@@ -12,6 +12,36 @@
   --accent: #8bc9df;
   --positive: #8dd3ad;
   --negative: #ffada9;
+  --aui-warning: #ffb35c;
+  --aui-warning-border: #a37e70;
+  --aui-warning-surface: #2e2530;
+  --aui-warning-soft: rgba(242, 161, 92, 0.14);
+  --aui-ink: rgba(255, 255, 255, 0.9);
+  --aui-muted: rgba(255, 255, 255, 0.46);
+  --aui-placeholder: rgba(255, 255, 255, 0.3);
+  --aui-surface: #1c1c1e;
+  --aui-subtle: rgba(255, 255, 255, 0.04);
+  --aui-overlay: #1f1f22;
+  --aui-border: rgba(255, 255, 255, 0.14);
+  --aui-border-strong: rgba(255, 255, 255, 0.2);
+  --aui-primary: rgba(255, 255, 255, 0.9);
+  --aui-on-primary: #161618;
+  --aui-danger: #ff8a7a;
+  --aui-danger-soft: rgba(255, 107, 95, 0.14);
+  --aui-success: #7dcf9f;
+  --aui-success-soft: rgba(125, 207, 159, 0.14);
+  --aui-info: #4fb0fe;
+  --aui-info-soft: rgba(79, 176, 254, 0.14);
+  --aui-blue: #4fb0fe;
+  --aui-green: #7dcf9f;
+  --aui-amber: #e6c24d;
+  --aui-orange: #f2a15c;
+  --aui-red: #ff6b5f;
+  --aui-pink: #f06db5;
+  --aui-purple: #b98af0;
+  --aui-teal: #4fc3b4;
+  --aui-cyan: #5cc6ee;
+  --aui-focus: rgba(77, 141, 255, 0.8);
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -65,8 +95,8 @@ textarea::placeholder {
   display: none;
 }
 .appearance-menu > summary:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
+  outline: 2px solid var(--aui-focus);
+  outline-offset: 2px;
 }
 .appearance-settings {
   position: absolute;
@@ -79,8 +109,8 @@ textarea::placeholder {
   padding: 20px;
   background: var(--surface);
   color: var(--text);
-  border: 1px solid var(--control);
-  border-radius: 6px;
+  border: 1px solid var(--aui-border);
+  border-radius: var(--aui-radius-lg);
   box-shadow: 0 8px 24px #0002;
 }
 .appearance-settings p {

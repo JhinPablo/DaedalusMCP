@@ -11,15 +11,85 @@ test("configuración compacta y nuevo chat dentro de la navegación", async ({
   await expect(page.locator("main .browser-notifications")).toHaveCount(0);
   const log = await page.getByLabel("Mensajes de la conversación").boundingBox();
   expect(log!.y).toBeLessThan(110);
-  const entry = page
-    .locator("nav .nav-entry")
-    .filter({ has: page.getByRole("button", { name: "Chats", exact: true }) });
+  // Fase 2: el único «Nuevo chat» accesible vive en la columna de chats (#chat-history);
+  // el selector anterior apuntaba a la subopción duplicada de la nav, ya eliminada.
+  const entry = page.locator("#chat-history");
   await expect(
     entry.getByRole("button", { name: "Nuevo chat", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Nuevo chat", exact: true }),
   ).toHaveCount(1);
+  // Sidenav única: un solo landmark de navegación; sin rail ni columna vieja.
+  const sidenav = page.getByRole("navigation", { name: "Navegación" });
+  await expect(page.getByRole("navigation")).toHaveCount(1);
+  await expect(page.locator(".icon-rail")).toHaveCount(0);
+  await expect(sidenav).toBeVisible();
+  await expect(page.getByText("Tu taller", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".sidebar-bottom")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Historial", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.locator(".topbar").getByRole("button", { name: /Te esperan/ }),
+  ).toHaveCount(0);
+  for (const name of [
+    "Chats",
+    "Publicaciones",
+    "Consola",
+    "Biblioteca de skills",
+    "Conexiones",
+  ]) {
+    await expect(
+      page.getByRole("button", { name, exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      sidenav.getByRole("button", { name, exact: true }),
+    ).toHaveCount(1);
+  }
+  // Ejecución/Visual/Agentes fuera de la sidenav (tabs del work area / Agentes+log).
+  for (const name of ["Ejecución", "Visual", "Agentes"]) {
+    await expect(
+      sidenav.getByRole("button", { name, exact: true }),
+    ).toHaveCount(0);
+  }
+  // «Te esperan»: único control en la sidenav, badge solo si hay conteo.
+  const waitingBtn = sidenav.getByRole("button", { name: /Te esperan/ });
+  await expect(waitingBtn).toHaveCount(1);
+  const waitingName = (await waitingBtn.getAttribute("aria-label")) ?? "";
+  const waitingBadge = waitingBtn.locator(".sidenav-badge");
+  const waitingMatch = waitingName.match(/(\d+) en espera/);
+  if (waitingMatch) {
+    await expect(waitingBadge).toHaveText(waitingMatch[1]);
+  } else {
+    await expect(waitingBadge).toHaveCount(0);
+  }
+  // Padre «Proyectos»: expandido por defecto, colapsa/expande y fija el filtro.
+  const projectsToggle = sidenav.getByRole("button", { name: /Proyectos/ });
+  await expect(projectsToggle).toHaveAttribute("aria-expanded", "true");
+  const onlyProject = sidenav.getByRole("button", {
+    name: "Proyecto de prueba",
+    exact: true,
+  });
+  await expect(onlyProject).toBeVisible();
+  await onlyProject.click();
+  await expect(onlyProject).toHaveAttribute("aria-current", "true");
+  await expect(page.locator(".breadcrumb")).toContainText("Proyecto de prueba");
+  await expect(
+    sidenav.getByText(/Sin chats en este proyecto/, { exact: false }),
+  ).toBeVisible();
+  await sidenav
+    .getByRole("button", { name: "Todos los proyectos", exact: true })
+    .click();
+  await expect(page.locator(".breadcrumb")).not.toContainText(
+    "Proyecto de prueba",
+  );
+  await projectsToggle.click();
+  await expect(projectsToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(onlyProject).toHaveCount(0);
+  await projectsToggle.click();
+  await expect(projectsToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(onlyProject).toBeVisible();
   await page
     .getByLabel("Tu petición", { exact: true })
     .fill("Un borrador antes de abrir los ajustes");
@@ -53,6 +123,13 @@ test("configuración compacta y nuevo chat dentro de la navegación", async ({
     );
     if (width === 390) {
       await page.getByLabel("Abrir navegación").click();
+      // Drawer móvil: la sidenav única (nav + chats) visible a la vez.
+      await expect(page.locator(".sidenav")).toBeVisible();
+      await expect(
+        page
+          .locator(".sidenav")
+          .getByRole("button", { name: "Chats", exact: true }),
+      ).toBeVisible();
       await entry.getByRole("button", { name: "Nuevo chat", exact: true }).click();
       await expect(page.getByLabel("Tu petición", { exact: true })).toBeEmpty();
       await expect(page.getByLabel("Tu petición", { exact: true })).toBeFocused();
@@ -89,6 +166,7 @@ test("el editor aprovecha el ancho y el contexto se adapta sin perder el borrado
     [1280, 600],
   ]) {
     await page.setViewportSize({ width, height });
+    if (width > 900) await expect(page.locator(".sidenav")).toBeVisible();
     const chat = await page.locator(".conversation-main").boundingBox();
     const composer = await page.locator(".conversation-main .composer").boundingBox();
     expect(composer!.width / chat!.width).toBeGreaterThan(0.94);
@@ -134,9 +212,15 @@ test("chat persistente, contexto secundario y publicaciones", async ({ page }) =
   await expect(page.getByLabel("Contexto de la conversación")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByLabel("Contexto de la conversación")).toHaveCount(0);
-  await page.getByRole("button", { name: "Publicaciones", exact: true }).click();
+  await page
+    .locator(".sidenav")
+    .getByRole("button", { name: "Publicaciones", exact: true })
+    .click();
   await expect(page.getByText("Todavía no hay candidatos")).toBeVisible();
-  await page.getByRole("button", { name: "Chats", exact: true }).click();
+  await page
+    .locator(".sidenav")
+    .getByRole("button", { name: "Chats", exact: true })
+    .click();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByLabel("Enviar petición")).toBeVisible();
   expect(
@@ -597,5 +681,172 @@ test("push opt-in, sound preferences and remote unsubscribe", async ({ page }) =
   await expect(
     page.getByRole("button", { name: "Activar notificaciones" }),
   ).toBeVisible();
-  expect(requests.some((r) => r.path.endsWith("/unsubscribe"))).toBe(true);
+  await expect
+    .poll(() => requests.some((r) => r.path.endsWith("/unsubscribe")))
+    .toBe(true);
+});
+
+test("muestra aviso local al completar un run planning cuando push falla", async ({
+  page,
+}) => {
+  const state = emptyWorkspace(),
+    at = new Date().toISOString();
+  state.projects.push({
+    id: "test",
+    name: "Prueba",
+    rootLabel: "fixture",
+    connectorId: "test",
+    createdAt: at,
+  });
+  const session = new Engine(state).createSession(
+    { role: "owner", id: "owner" },
+    "test",
+    "Plan con aviso local",
+    "Preparar el plan",
+  );
+  await page.addInitScript(
+    ({ sessionId }) => {
+      localStorage.setItem("daedalus:v1:selected-session", JSON.stringify(sessionId));
+      type Notice = {
+        title: string;
+        body?: string;
+        tag?: string;
+        icon?: string;
+        badge?: string;
+        silent?: boolean;
+      };
+      const notices: Notice[] = [];
+      Object.assign(window, { __notices: notices });
+      if (!("PushManager" in window))
+        Object.defineProperty(window, "PushManager", {
+          value: class {},
+          configurable: true,
+        });
+      class FakeNotification {
+        static permission = "default";
+        static requestPermission = async () => {
+          FakeNotification.permission = "granted";
+          return "granted";
+        };
+        onclick = null;
+        constructor(title: string, options: Notice) {
+          notices.push({
+            title,
+            body: options.body,
+            tag: options.tag,
+            icon: options.icon,
+            badge: options.badge,
+            silent: options.silent,
+          });
+        }
+        close() {}
+      }
+      Object.defineProperty(window, "Notification", {
+        value: FakeNotification,
+        configurable: true,
+      });
+      const registration = {
+        showNotification: async (title: string, options: Notice) => {
+          notices.push({
+            title,
+            body: options.body,
+            tag: options.tag,
+            icon: options.icon,
+            badge: options.badge,
+            silent: options.silent,
+          });
+        },
+      };
+      Object.defineProperty(navigator, "serviceWorker", {
+        value: {
+          register: async () => registration,
+          ready: Promise.resolve(registration),
+          addEventListener() {},
+          removeEventListener() {},
+        },
+      });
+    },
+    { sessionId: session.id },
+  );
+  await page.route("**/api/state", (route) => route.fulfill({ json: state }));
+  await page.route("**/api/push/**", (route) =>
+    route.fulfill({ status: 503, json: { error: "Push deshabilitado en la prueba" } }),
+  );
+  await page.goto("/");
+  await page.getByLabel("Configuración", { exact: true }).click();
+  await page.getByRole("button", { name: "Activar notificaciones" }).click();
+  await expect(
+    page.getByText("Avisos locales activos en este dispositivo.", { exact: false }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  state.runs.push({
+    id: "run-planning",
+    sessionId: session.id,
+    projectId: "test",
+    kind: "planning",
+    status: "completed",
+    prompt: "",
+    skills: [],
+    createdAt: at,
+    output: "Plan listo",
+  } as AgentRun);
+  state.revision++;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as { __notices: Array<{ title: string }> }
+          ).__notices.some((notice) => notice.title === "El chat está listo"),
+      ),
+    )
+    .toBe(true);
+  const notice = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __notices: Array<{
+            title: string;
+            body?: string;
+            tag?: string;
+            icon?: string;
+            badge?: string;
+            silent?: boolean;
+          }>;
+        }
+      ).__notices.find((item) => item.title === "El chat está listo"),
+  );
+  expect(notice).toMatchObject({
+    body: "Daedalus ha respondido. Abre el chat para continuar.",
+    tag: "run:run-planning:completed",
+    icon: "/icons/icon-192.png",
+    badge: "/icons/badge.png",
+    silent: true,
+  });
+});
+
+test("sidenav móvil: drawer cerrado, abre con el menú y Esc devuelve el foco", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  const sidenav = page.locator(".sidenav");
+  const offscreen = async () => {
+    const box = await sidenav.boundingBox();
+    return !!box && box.x + box.width <= 0;
+  };
+  await expect.poll(offscreen).toBe(true);
+  const menu = page.getByLabel("Abrir navegación");
+  await menu.click();
+  await expect.poll(async () => {
+    const box = await sidenav.boundingBox();
+    return !!box && box.x >= 0;
+  }).toBe(true);
+  await expect(
+    sidenav.getByRole("button", { name: "Chats", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect.poll(offscreen).toBe(true);
+  await expect(menu).toBeFocused();
 });

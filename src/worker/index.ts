@@ -8,7 +8,7 @@ import { digest, DomainError } from "../shared/engine";
 import { normalizeWorkspace, type Workspace, activeStatuses } from "../shared/model";
 import { handleMcp } from "../server/mcp";
 import { PushDelivery } from "./push";
-import { workspaceNotices } from "../web/notifications";
+import { workspaceNotices } from "../shared/notifications";
 
 export interface Env {
   WORKSPACE: DurableObjectNamespace<WorkspaceObject>;

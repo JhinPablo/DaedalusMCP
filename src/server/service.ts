@@ -14,6 +14,7 @@ import {
 import { z } from "zod";
 import { Engine, DomainError, digest } from "../shared/engine";
 import {
+  chatImagesSchema,
   engineSelectionInput,
   modelOptionSchema,
   normalizeWorkspace,
@@ -62,7 +63,7 @@ const completion = z.object({
   localArtifactPath: z.string().max(2000).optional(),
 });
 
-export async function readJson(request: Request) {
+export async function readJson(request: Request, maxBytes = 1024 * 1024) {
   const reader = request.body?.getReader();
   if (!reader) return {};
   const chunks: Uint8Array[] = [];
@@ -71,7 +72,7 @@ export async function readJson(request: Request) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > 1024 * 1024) {
+    if (size > maxBytes) {
       await reader.cancel();
       throw new DomainError(413, "Solicitud demasiado grande.");
     }
@@ -433,29 +434,29 @@ export class Service {
           .object({
             sessionId: ident.optional(),
             projectId: ident.optional(),
-            message: text,
+            message: z.string().max(30000),
+            newSession: z.boolean().optional(),
+            images: chatImagesSchema.optional(),
           })
-          .parse(await readJson(request));
+          .superRefine((b, ctx) => {
+            if (!b.message.trim() && !b.images?.length)
+              ctx.addIssue({
+                code: "custom",
+                path: ["message"],
+                message: "El mensaje no puede estar vacío sin imágenes adjuntas.",
+              });
+          })
+          .parse(await readJson(request, 3 * 1024 * 1024));
         const result = this.mutate((e) => {
-          e.owner(p);
-          const existing = body.sessionId ? e.session(body.sessionId) : undefined;
-          if (!existing && !body.projectId)
-            throw new DomainError(
-              400,
-              "Selecciona un proyecto para esta conversación.",
-            );
-          const session =
-            existing ??
-            e.createSession(
-              p,
-              body.projectId!,
-              body.message.replace(/\s+/g, " ").slice(0, 80),
-              body.message,
-            );
-          const run = e.plan(p, session.id, body.message, !!existing);
-          return { sessionId: session.id, runId: run.id };
+          const r = e.sendChat(p, body);
+          return {
+            sessionId: r.session.id,
+            runId: r.run?.id ?? null,
+            queued: r.queued,
+            created: r.created,
+          };
         });
-        return Response.json(result, { status: 201 });
+        return Response.json(result, { status: result.created ? 201 : 200 });
       }
       if (method === "POST" && path === "/api/credentials") {
         const body = z
@@ -798,7 +799,7 @@ export class Service {
         );
       }
       const sessionRoute = path.match(
-        /^\/api\/sessions\/([^/]+)\/(plan|proposal|decision|branch|node|cancel|resume)$/,
+        /^\/api\/sessions\/([^/]+)\/(plan|proposal|decision|branch|node|cancel|resume|rename|archive|restore|trash|pin)$/,
       );
       if (method === "POST" && sessionRoute) {
         const sessionId = sessionRoute[1],
@@ -849,6 +850,14 @@ export class Service {
           }
           e.owner(p);
           const s = e.session(sessionId);
+          if (action === "rename") {
+            const data = z.object({ title: short }).parse(body);
+            return e.renameSession(p, sessionId, data.title);
+          }
+          if (action === "archive") return e.archiveSession(p, sessionId);
+          if (action === "pin") return e.pinSession(p, sessionId);
+          if (action === "restore") return e.restoreSession(p, sessionId);
+          if (action === "trash") return e.trashSession(p, sessionId);
           if (action === "cancel") return e.cancel(p, sessionId);
           if (action === "branch") {
             const data = z
@@ -862,6 +871,7 @@ export class Service {
               kind: "idea" as const,
             };
             s.nodes.push(n);
+            e.touch(s);
             e.event("idea.branched", data.title, s.id);
             return n;
           }
@@ -870,6 +880,7 @@ export class Service {
             const n = s.nodes.find((n) => n.id === data.id);
             if (!n) throw new DomainError(404, "Nodo no encontrado.");
             n.collapsed = data.collapsed;
+            e.touch(s);
             return n;
           }
           if (action === "resume") {
@@ -883,6 +894,7 @@ export class Service {
                 "Revisa y vuelve a proponer el plan antes de continuar.",
               );
             s.phase = "executing";
+            e.touch(s);
             e.schedule(s);
           }
         });

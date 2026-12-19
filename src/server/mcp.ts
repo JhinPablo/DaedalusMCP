@@ -1,7 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { proposalInput, type Principal } from "../shared/model";
+import {
+  proposalInput,
+  visualEdgeInputSchema,
+  visualNodeSchema,
+  type Principal,
+} from "../shared/model";
 import type { Service } from "./service";
 
 export async function handleMcp(
@@ -25,11 +30,22 @@ export async function handleMcp(
     },
     async ({ sessionId }) => {
       const state = service.view(principal);
+      const visualSummary = (v: (typeof state.visuals)[number]) => ({
+        id: v.id,
+        kind: v.kind,
+        title: v.title,
+        version: v.version,
+        revision: v.revision,
+        updatedAt: v.updatedAt,
+      });
       return output(
         sessionId
           ? {
               session: state.sessions.find((s) => s.id === sessionId),
               runs: state.runs.filter((r) => r.sessionId === sessionId),
+              visuals: state.visuals
+                .filter((v) => v.sessionId === sessionId)
+                .map(visualSummary),
             }
           : {
               projects: state.projects,
@@ -38,6 +54,26 @@ export async function handleMcp(
                 title: s.title,
                 phase: s.phase,
                 projectId: s.projectId,
+                createdAt: s.createdAt,
+                updatedAt: s.updatedAt,
+                archived: !!s.archivedAt,
+                archivedAt: s.archivedAt,
+                deleted: !!s.deletedAt,
+                deletedAt: s.deletedAt,
+                pinned: !!s.pinnedAt,
+                pinnedAt: s.pinnedAt ?? null,
+                active: state.runs.some(
+                  (r) =>
+                    r.sessionId === s.id &&
+                    ["queued", "running", "waiting_permission", "uncertain"].includes(
+                      r.status,
+                    ),
+                ),
+                visual:
+                  state.visuals
+                    .filter((v) => v.sessionId === s.id)
+                    .map(visualSummary)
+                    .at(-1) ?? null,
               })),
             },
       );
@@ -87,6 +123,34 @@ export async function handleMcp(
       ),
   );
   server.registerTool(
+    "upsert_visual",
+    {
+      description:
+        "Crea o actualiza el visual vivo de una sesión (mapa mental, mapa conceptual o arquitectura). Es evidencia externa; no aprueba ni cambia la fase, la propuesta, las aprobaciones ni el digest del plan. Sin id crea uno nuevo; con id actualiza ese visual (same revision con expectedRevision para evitar sobrescrituras).",
+      inputSchema: {
+        sessionId: z.string(),
+        id: z
+          .string()
+          .regex(/^[a-zA-Z0-9_-]{1,100}$/)
+          .optional(),
+        kind: z.enum(["concept_map", "mind_map", "architecture_diagram"]),
+        title: z.string().min(1).max(120).optional(),
+        nodes: z.array(visualNodeSchema).min(1).max(60),
+        edges: z.array(visualEdgeInputSchema).max(120).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
+        expectedRevision: z.number().int().positive().optional(),
+        proposalVersion: z.number().int().positive().optional(),
+      },
+    },
+    async ({ sessionId, ...input }) =>
+      output(
+        service.mutate((e) => {
+          const visual = e.upsertVisual(principal, { sessionId, ...input });
+          return { ok: true, visual };
+        }),
+      ),
+  );
+  server.registerTool(
     "list_engines",
     {
       description:
@@ -131,7 +195,7 @@ export async function handleMcp(
       contents: [
         {
           uri: uri.href,
-          text: "Idea → brainstorming → alternativas → crítica → aprobación de enfoque → aprobación de prompt y plan → ejecución local de Codex → pruebas → revisión independiente con OpenCode (DeepSeek, suscripción OpenCode Go). Las aprobaciones son exclusivas del propietario en el panel. Nunca te autoapruebes ni interpretes una observación como una aprobación.",
+          text: "Idea → brainstorming → alternativas → crítica → aprobación de enfoque → aprobación de prompt y plan → ejecución local con OpenCode (builderEngine=opencode) → pruebas → revisión independiente con OpenCode (DeepSeek, suscripción OpenCode Go). Las aprobaciones son exclusivas del propietario en el panel. Nunca te autoapruebes ni interpretes una observación como una aprobación. Usa upsert_visual para crear o actualizar el visual vivo de la sesión (mapa mental al explorar, mapa conceptual para opciones/relaciones, arquitectura al diseñar/ejecutar); es evidencia externa y no afecta aprobaciones ni el digest.",
         },
       ],
     }),

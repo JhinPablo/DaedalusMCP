@@ -2,13 +2,20 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   activeStatuses,
+  chatImagesSchema,
   currentVersion,
+  MAX_VISUALS_PER_SESSION,
   proposalInput,
+  sessionActivityAt,
   terminalStatuses,
+  visualInput,
   type AgentRun,
+  type ChatImage,
   type Principal,
   type Proposal,
   type Session,
+  type SessionVisual,
+  type VisualKind,
   type Workspace,
 } from "./model";
 import { canRetryPreflight } from "./run-state";
@@ -23,6 +30,17 @@ export class DomainError extends Error {
 }
 export const digest = (value: unknown) =>
   bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
+/** Valida adjuntos de chat; devuelve copia limpia o lanza DomainError 400. */
+export function validateChatImages(images: ChatImage[] | undefined): ChatImage[] | undefined {
+  if (!images || images.length === 0) return undefined;
+  const parsed = chatImagesSchema.safeParse(images);
+  if (!parsed.success)
+    throw new DomainError(
+      400,
+      parsed.error.issues[0]?.message ?? "Imágenes adjuntas no válidas.",
+    );
+  return parsed.data;
+}
 const now = () => new Date().toISOString();
 const id = () => crypto.randomUUID();
 export function assertDag(proposal: Proposal) {
@@ -46,6 +64,9 @@ export function assertDag(proposal: Proposal) {
 }
 export class Engine {
   constructor(public state: Workspace) {}
+  touch(s: Session) {
+    s.updatedAt = now();
+  }
   event(type: string, message: string, sessionId?: string, runId?: string) {
     this.state.events.push({
       id: id(),
@@ -60,6 +81,100 @@ export class Engine {
   owner(p: Principal) {
     if (p.role !== "owner")
       throw new DomainError(403, "Solo el propietario puede tomar esta decisión.");
+  }
+  upsertVisual(p: Principal, input: unknown): SessionVisual {
+    if (!["owner", "mcp"].includes(p.role))
+      throw new DomainError(403, "Acceso denegado.");
+    const data = visualInput.parse(input);
+    const s = this.session(data.sessionId);
+    this.state.visuals ??= [];
+    const existing = data.id
+      ? this.state.visuals.find((v) => v.id === data.id)
+      : undefined;
+    if (existing && existing.sessionId !== s.id)
+      throw new DomainError(409, "El visual ya existe en otra sesión.");
+    if (data.expectedRevision !== undefined) {
+      if (!existing)
+        throw new DomainError(409, "El visual indicado no existe en esta sesión.");
+      if (existing.revision !== data.expectedRevision)
+        throw new DomainError(
+          409,
+          `El visual cambió (revisión actual ${existing.revision}); vuelve a leerlo antes de guardarlo.`,
+        );
+    }
+    if (
+      !existing &&
+      this.state.visuals.filter((v) => v.sessionId === s.id).length >=
+        MAX_VISUALS_PER_SESSION
+    )
+      throw new DomainError(
+        409,
+        `Límite de ${MAX_VISUALS_PER_SESSION} visuals por sesión alcanzado.`,
+      );
+    const usedEdgeIds = new Set<string>();
+    const edges = data.edges.map((e) => {
+      let edgeId = e.id ?? `${e.from}->${e.to}`;
+      let suffix = 2;
+      while (usedEdgeIds.has(edgeId)) edgeId = `${e.from}->${e.to}#${suffix++}`;
+      usedEdgeIds.add(edgeId);
+      return { ...e, id: edgeId };
+    });
+    const title =
+      data.title ??
+      existing?.title ??
+      ({ concept_map: "Mapa conceptual", mind_map: "Mapa mental", architecture_diagram: "Arquitectura" } satisfies Record<VisualKind, string>)[data.kind];
+    const visualDigest = digest({
+      kind: data.kind,
+      title,
+      nodes: data.nodes,
+      edges,
+    });
+    const stamp = now();
+    const visual: SessionVisual = existing
+      ? {
+          ...existing,
+          kind: data.kind,
+          title,
+          version:
+            visualDigest !== existing.digest ? existing.version + 1 : existing.version,
+          revision: existing.revision + 1,
+          digest: visualDigest,
+          proposalVersion:
+            data.proposalVersion ?? currentVersion(s)?.version ?? existing.proposalVersion,
+          nodes: data.nodes,
+          edges,
+          payload: data.payload ?? existing.payload,
+          source: p.role,
+          updatedBy: p.id,
+          updatedAt: stamp,
+        }
+      : {
+          id: data.id ?? id(),
+          sessionId: s.id,
+          kind: data.kind,
+          title,
+          version: 1,
+          revision: 1,
+          digest: visualDigest,
+          proposalVersion: data.proposalVersion ?? currentVersion(s)?.version,
+          nodes: data.nodes,
+          edges,
+          payload: data.payload,
+          source: p.role,
+          createdBy: p.id,
+          createdAt: stamp,
+          updatedAt: stamp,
+        };
+    if (existing) {
+      const i = this.state.visuals.indexOf(existing);
+      this.state.visuals[i] = visual;
+    } else this.state.visuals.push(visual);
+    this.event(
+      "mcp.visual",
+      `Visual ${visual.kind} “${visual.title}” v${visual.version}`,
+      s.id,
+    );
+    return visual;
   }
   session(sessionId: string) {
     const s = this.state.sessions.find((s) => s.id === sessionId);
@@ -116,30 +231,200 @@ export class Engine {
     );
     return run;
   }
-  createSession(p: Principal, projectId: string, title: string, idea: string) {
+  createSession(
+    p: Principal,
+    projectId: string,
+    title: string,
+    idea: string,
+    images?: ChatImage[],
+  ) {
     this.owner(p);
+    const validImages = validateChatImages(images);
     if (!this.state.projects.some((x) => x.id === projectId))
       throw new DomainError(404, "Proyecto no registrado por el conector.");
+    const stamp = now();
     const s: Session = {
       id: id(),
       projectId,
       title,
       phase: "idea",
       nodes: [{ id: id(), kind: "idea", title, content: idea }],
-      messages: [{ id: id(), role: "user", content: idea, createdAt: now() }],
+      messages: [
+        {
+          id: id(),
+          role: "user",
+          content: idea,
+          createdAt: stamp,
+          ...(validImages ? { images: validImages } : {}),
+        },
+      ],
       versions: [],
       approvals: [],
       tasks: [],
-      createdAt: now(),
+      createdAt: stamp,
+      updatedAt: stamp,
+      archivedAt: null,
+      deletedAt: null,
     };
     this.state.sessions.push(s);
     this.event("session.created", "Idea creada", s.id);
     return s;
   }
-  plan(p: Principal, sessionId: string, message: string, recordMessage = true) {
+  hasActiveRuns(s: Session) {
+    return this.state.runs.some(
+      (r) => r.sessionId === s.id && activeStatuses.includes(r.status),
+    );
+  }
+  reusableSession(projectId: string) {
+    return this.state.sessions
+      .filter(
+        (s) =>
+          s.projectId === projectId && !s.archivedAt && !s.deletedAt,
+      )
+      .sort(
+        (a, b) =>
+          Date.parse(sessionActivityAt(b)) -
+          Date.parse(sessionActivityAt(a)),
+      )
+      .at(0);
+  }
+  renameSession(p: Principal, sessionId: string, title: string) {
+    this.owner(p);
+    const trimmed = title.trim();
+    if (!trimmed) throw new DomainError(400, "El título no puede estar vacío.");
+    const s = this.session(sessionId);
+    s.title = trimmed.slice(0, 200);
+    this.touch(s);
+    this.event("session.renamed", `Chat renombrado a “${s.title}”`, s.id);
+    return s;
+  }
+  archiveSession(p: Principal, sessionId: string) {
     this.owner(p);
     const s = this.session(sessionId);
+    if (s.deletedAt)
+      throw new DomainError(409, "El chat está en la papelera; restaúralo primero.");
+    s.archivedAt = now();
+    this.touch(s);
+    this.event("session.archived", "Chat archivado", s.id);
+    return s;
+  }
+  restoreSession(p: Principal, sessionId: string) {
+    this.owner(p);
+    const s = this.session(sessionId);
+    s.archivedAt = null;
+    s.deletedAt = null;
+    this.touch(s);
+    this.event("session.restored", "Chat restaurado", s.id);
+    return s;
+  }
+  trashSession(p: Principal, sessionId: string) {
+    this.owner(p);
+    const s = this.session(sessionId);
+    s.deletedAt = now();
+    this.touch(s);
+    this.event("session.trashed", "Chat movido a la papelera", s.id);
+    return s;
+  }
+  pinSession(p: Principal, sessionId: string) {
+    this.owner(p);
+    const s = this.session(sessionId);
+    const pinned = !s.pinnedAt;
+    s.pinnedAt = pinned ? now() : null;
+    this.touch(s);
+    this.event(
+      pinned ? "session.pinned" : "session.unpinned",
+      pinned ? "Chat fijado" : "Chat desfijado",
+      s.id,
+    );
+    return s;
+  }
+  sendChat(
+    p: Principal,
+    input: {
+      sessionId?: string;
+      projectId?: string;
+      message: string;
+      newSession?: boolean;
+      images?: ChatImage[];
+    },
+  ) {
+    this.owner(p);
+    const images = validateChatImages(input.images);
+    if (!input.message.trim() && !images?.length)
+      throw new DomainError(400, "El mensaje no puede estar vacío sin imágenes adjuntas.");
+    let session = input.sessionId
+      ? this.session(input.sessionId)
+      : undefined;
+    let created = false;
+    if (session && (session.archivedAt || session.deletedAt))
+      throw new DomainError(
+        409,
+        "Ese chat está archivado o en la papelera. Ábrelo desde el historial y restaúralo si quieres seguir en él.",
+      );
+    if (!session && !input.newSession) {
+      const projectId = input.projectId;
+      if (projectId) session = this.reusableSession(projectId);
+    }
+    if (!session) {
+      if (!input.projectId)
+        throw new DomainError(
+          400,
+          "Selecciona un proyecto para esta conversación.",
+        );
+      session = this.createSession(
+        p,
+        input.projectId,
+        input.message.trim()
+          ? input.message.replace(/\s+/g, " ").trim().slice(0, 80)
+          : (images?.[0]?.name ?? "Imagen adjunta"),
+        input.message,
+        images,
+      );
+      created = true;
+    }
+    if (this.hasActiveRuns(session)) {
+      session.messages.push({
+        id: id(),
+        role: "user",
+        content: input.message,
+        createdAt: now(),
+        queued: true,
+        ...(images ? { images } : {}),
+      });
+      this.touch(session);
+      this.event(
+        "session.message_queued",
+        "Mensaje añadido al chat en curso; se aplicará en el siguiente ciclo",
+        session.id,
+      );
+      return { session, run: null as AgentRun | null, queued: true, created };
+    }
+    const run = this.plan(p, session.id, input.message, !created, images);
+    return { session, run, queued: false, created };
+  }
+  plan(
+    p: Principal,
+    sessionId: string,
+    message: string,
+    recordMessage = true,
+    images?: ChatImage[],
+  ) {
+    this.owner(p);
+    const s = this.session(sessionId);
+    if (s.archivedAt || s.deletedAt)
+      throw new DomainError(
+        409,
+        "Ese chat está archivado o en la papelera y no puede iniciar un ciclo.",
+      );
     this.idle(s);
+    return this.startPlanningCycle(s, message, recordMessage, images);
+  }
+  startPlanningCycle(
+    s: Session,
+    message: string,
+    recordMessage = true,
+    images?: ChatImage[],
+  ) {
     const returnPhase = s.phase;
     if (recordMessage)
       s.messages.push({
@@ -147,11 +432,19 @@ export class Engine {
         role: "user",
         content: message,
         createdAt: now(),
+        ...(images?.length ? { images: validateChatImages(images) } : {}),
       });
+    this.touch(s);
     s.phase = "planning";
+    // v1: el planificador NO ve los píxeles; solo una referencia textual a los adjuntos.
     const context = s.messages
       .slice(-20)
-      .map((m) => `${m.role}: ${m.content}`)
+      .map((m) => {
+        const note = m.images?.length
+          ? ` [adjunta ${m.images.length} imagen(es): ${m.images.map((i) => i.name).join(", ")}]`
+          : "";
+        return `${m.role}: ${m.content}${note}`;
+      })
       .join("\n\n");
     const run = this.queue(
       s,
@@ -162,6 +455,21 @@ export class Engine {
     );
     run.returnPhase = returnPhase;
     return run;
+  }
+  drainQueued(s: Session) {
+    if (this.hasActiveRuns(s)) return;
+    if (!["idea", "completed", "paused"].includes(s.phase)) return;
+    const queued = s.messages.filter((m) => m.queued);
+    if (!queued.length) return;
+    const last = queued.at(-1)!;
+    for (const m of queued) delete m.queued;
+    this.touch(s);
+    this.event(
+      "session.queue_drained",
+      "Los mensajes en cola inician un nuevo ciclo de planeación",
+      s.id,
+    );
+    this.startPlanningCycle(s, last.content, false);
   }
   propose(p: Principal, sessionId: string, input: unknown) {
     if (!["owner", "mcp", "connector"].includes(p.role))
@@ -227,6 +535,7 @@ export class Engine {
       content: proposal.recommendation,
       createdAt: now(),
     });
+    this.touch(s);
     this.event(
       "proposal.created",
       `Propuesta v${s.versions.length}; requiere nuevas aprobaciones`,
@@ -276,6 +585,7 @@ export class Engine {
         : milestone === "approach"
           ? "plan"
           : "executing";
+    this.touch(s);
     this.event(
       "approval." + decision,
       `${milestone === "approach" ? "Enfoque" : "Ejecución"}: ${decision}. ${explanation}`,
@@ -378,7 +688,7 @@ export class Engine {
           ? (c.planning ?? c.opencode)
           : r.kind === "review"
             ? c.opencode
-            : c.codex),
+            : c.opencode || c.codex),
     );
     if (!run) return null;
     if (run.kind !== "planning") {
@@ -439,11 +749,13 @@ export class Engine {
       .forEach((x) => (x.decision = "decline"));
     const task = s.tasks.find((t) => t.id === r.taskId);
     if (task) task.status = r.status === "completed" ? "completed" : "failed";
+    this.touch(s);
     this.event("run." + r.status, result.error ?? "Ejecución " + r.status, s.id, r.id);
     if (s.phase === "cancelled") return;
     if (r.status !== "completed") {
       s.phase = "paused";
       this.cancelQueued(s);
+      this.drainQueued(s);
       return;
     }
     if (r.kind === "planning") {
@@ -462,12 +774,14 @@ export class Engine {
           s.id,
           r.id,
         );
+        this.drainQueued(s);
         return;
       }
       if (!result.proposal) {
         r.status = "failed";
         r.error = "El planificador no devolvió una propuesta válida.";
         s.phase = "paused";
+        this.drainQueued(s);
         return;
       }
       this.propose(p, s.id, result.proposal);
@@ -504,6 +818,7 @@ export class Engine {
       }
       this.schedule(s);
     }
+    this.drainQueued(s);
     for (const other of this.state.sessions.filter(
       (x) => x.id !== s.id && x.phase === "executing",
     ))
@@ -563,6 +878,7 @@ export class Engine {
     this.owner(p);
     const s = this.session(sessionId);
     s.phase = "cancelled";
+    this.touch(s);
     this.cancelQueued(s);
     this.event(
       "session.cancelled",

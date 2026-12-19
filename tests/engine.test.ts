@@ -156,6 +156,28 @@ describe("Aprobaciones y coordinación", () => {
     expect(e.claim(connector)?.kind).toBe("planning");
     expect(e.claim(connector)).toBeNull();
   });
+  it("reclama una tarea aprobada con opencode=true/codex=false y no con ambos false; codex=true sigue reclamando", () => {
+    const oc = setup();
+    oc.e.propose(owner, oc.s.id, proposal);
+    approve(oc.e, oc.s.id);
+    const c1 = oc.e.state.connectors[0];
+    c1.opencode = true; c1.codex = false;
+    expect(oc.e.claim(connector)?.taskId).toBe("counter");
+
+    const none = setup();
+    none.e.propose(owner, none.s.id, proposal);
+    approve(none.e, none.s.id);
+    const c2 = none.e.state.connectors[0];
+    c2.opencode = false; c2.codex = false;
+    expect(none.e.claim(connector)).toBeNull();
+
+    const cx = setup();
+    cx.e.propose(owner, cx.s.id, proposal);
+    approve(cx.e, cx.s.id);
+    const c3 = cx.e.state.connectors[0];
+    c3.opencode = false; c3.codex = true;
+    expect(cx.e.claim(connector)?.taskId).toBe("counter");
+  });
   it("no entrega tareas antes de ambas aprobaciones", () => {
     const { e, s } = setup();
     e.propose(mcp, s.id, proposal);

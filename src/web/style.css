@@ -15,6 +15,46 @@
   --accent: #1b6c80;
   --positive: #1e7b4f;
   --negative: #a82329;
+  /* Design system --aui-* (superficies tocadas; aliasa tema claro/oscuro) */
+  --aui-font: "IBM Plex Sans", sans-serif;
+  --aui-font-mono: "IBM Plex Mono", monospace;
+  --aui-radius-sm: 5px;
+  --aui-radius: 7px;
+  --aui-radius-lg: 10px;
+  --aui-shadow-card: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.4);
+  --aui-shadow-popover: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 32px -8px rgba(0, 0, 0, 0.6);
+  --aui-ink: var(--text);
+  --aui-muted: var(--muted);
+  --aui-warning: #795309;
+  --aui-warning-border: #e5c272;
+  --aui-warning-surface: #fff9ed;
+  --aui-warning-soft: rgba(242, 161, 92, 0.14);
+  /* Color claro legible (equivalentes sobre tokens del tema; oscuro en appearance.css) */
+  --aui-placeholder: color-mix(in srgb, var(--muted) 55%, transparent);
+  --aui-surface: var(--surface);
+  --aui-subtle: color-mix(in srgb, var(--active) 55%, transparent);
+  --aui-active: var(--active);
+  --aui-overlay: var(--raised);
+  --aui-border: var(--border);
+  --aui-border-strong: color-mix(in srgb, var(--text) 28%, var(--border));
+  --aui-primary: var(--text);
+  --aui-on-primary: var(--ground);
+  --aui-danger: #c23327;
+  --aui-danger-soft: rgba(255, 107, 95, 0.14);
+  --aui-success: #1e7b4f;
+  --aui-success-soft: rgba(125, 207, 159, 0.14);
+  --aui-info: #4fb0fe;
+  --aui-info-soft: rgba(79, 176, 254, 0.14);
+  --aui-blue: #4fb0fe;
+  --aui-green: #7dcf9f;
+  --aui-amber: #e6c24d;
+  --aui-orange: #f2a15c;
+  --aui-red: #ff6b5f;
+  --aui-pink: #f06db5;
+  --aui-purple: #b98af0;
+  --aui-teal: #4fc3b4;
+  --aui-cyan: #5cc6ee;
+  --aui-focus: rgba(77, 141, 255, 0.8);
   font-size: 14px;
   line-height: 1.5;
 }
@@ -23,6 +63,9 @@
 }
 body {
   margin: 0;
+  /* Guard adicional (no sustituto de corregir cada regla): ningún nowrap interno
+     convierte un recorte en scroll horizontal del documento. */
+  overflow-x: clip;
 }
 button,
 input,
@@ -200,15 +243,14 @@ small {
 }
 .app-shell {
   display: grid;
-  grid-template-columns: 228px minmax(0, 1fr);
+  grid-template-columns: 264px minmax(0, 1fr);
   height: 100dvh;
-  min-height: 650px;
 }
 .sidebar {
   display: flex;
   flex-direction: column;
-  padding: 28px 16px 12px;
-  overflow: auto;
+  padding: 0;
+  overflow: hidden;
 }
 .brand {
   display: flex;
@@ -412,15 +454,17 @@ small {
 .topbar-right {
   gap: 8px;
 }
-.topbar-right > button {
+.topbar-right > button:not(.aui-btn) {
   border: 0;
   background: none;
   margin-left: 15px;
 }
 .sheet {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 16px;
+  /* Un borde efectivo: con glass, el anillo de --glass-edge hace de borde
+     (glass.css pone border-color transparente); sin glass queda este hairline. */
+  border: 1px solid var(--aui-border);
+  border-radius: var(--aui-radius-lg);
   overflow: auto;
   flex: 1;
   min-height: 0;
@@ -1528,11 +1572,7 @@ small {
 }
 @media (max-width: 1150px) {
   .app-shell {
-    grid-template-columns: 205px minmax(0, 1fr);
-  }
-  .sidebar {
-    padding-left: 10px;
-    padding-right: 10px;
+    grid-template-columns: 240px minmax(0, 1fr);
   }
   .workshop-layout {
     grid-template-columns: minmax(0, 1fr) 320px;
@@ -1568,27 +1608,45 @@ small {
 }
 @media (max-width: 900px) {
   .app-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
   }
-  .sidebar {
-    display: none;
-  }
-  .sidebar.nav-open {
-    display: flex;
+  .app-shell .sidenav {
     position: fixed;
-    z-index: 40;
+    top: 0;
     left: 0;
-    top: 50px;
-    bottom: 0;
-    width: 250px;
-    background: var(--ground);
-    border-right: 1px solid var(--border);
+    height: 100dvh;
+    width: min(300px, 85vw);
+    z-index: 41;
+    transform: translateX(-105%);
+    transition: transform 0.2s ease;
+    box-shadow: var(--aui-shadow-popover);
+  }
+  .app-shell.nav-open .sidenav {
+    transform: translateX(0);
   }
   .mobile-menu {
     display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    /* .icon-button impone width:32px; «Menú»+icono no caben y empujaban la fila. */
+    width: auto;
+    flex: none;
     border: 0;
     background: none;
+    border-radius: var(--aui-radius);
   }
+  .breadcrumb {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .breadcrumb > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .topbar { width: 100%; }
   .topbar {
     height: 50px;
     min-height: 50px;
@@ -1609,7 +1667,7 @@ small {
   }
   .sheet {
     margin: 0 8px;
-    border-radius: 12px;
+    border-radius: var(--aui-radius-lg);
   }
   .workshop-layout {
     grid-template-columns: minmax(0, 1fr) 340px;
@@ -1838,6 +1896,11 @@ small {
     overflow: hidden;
     white-space: nowrap;
   }
+  /* Truncado por el centro: se ocultan los segmentos intermedios antes que desbordar. */
+  .breadcrumb > span:first-child,
+  .breadcrumb > svg:first-of-type {
+    display: none;
+  }
   .breadcrumb > span:last-child {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1921,19 +1984,6 @@ small {
 .desktop-flow {
   width: 100%;
   height: 100%;
-}
-.project-switch {
-  font-size: 11px;
-  color: var(--muted);
-  margin: 17px 7px 0;
-  font-weight: 400;
-}
-.project-switch select {
-  font-size: 12px;
-  min-height: 34px;
-  background: transparent;
-  padding: 6px 8px;
-  border-color: var(--border);
 }
 .chat-welcome > svg {
   color: var(--accent);
@@ -2125,4 +2175,22 @@ small {
   padding: 5px 8px;
   white-space: nowrap;
   font-size: 12px;
+}
+
+.waiting-tray{padding:12px 16px;border-bottom:1px solid var(--line,#ddd)}.waiting-tray ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}.waiting-tray button{text-align:left;display:flex;flex-direction:column;gap:2px}.task-lane{margin-top:12px}.task-lane h3{margin:8px 0}
+/* <=900px: sheet bajo la topbar (no popover anclado a escritorio), con scroll
+   interno para que nunca aplaste el composer; tarjetas a todo el ancho útil. */
+@media (max-width: 900px) {
+  .waiting-tray {
+    margin: 8px 12px 0;
+    padding: 12px;
+    border: 1px solid var(--aui-border);
+    border-radius: var(--aui-radius-lg);
+    background: var(--surface);
+    max-height: calc(100dvh - 72px);
+    overflow-y: auto;
+    flex-shrink: 0;
+  }
+  .waiting-tray button { width: 100%; min-width: 0; }
+  .waiting-tray button span, .waiting-tray button strong { overflow-wrap: anywhere; }
 }
