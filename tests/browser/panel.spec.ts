@@ -253,6 +253,11 @@ test("fondos Remotion día/noche, preferencias de vidrio y accesibilidad", async
       page.locator(".sheet").evaluate((el) => getComputedStyle(el).backdropFilter),
     )
     .not.toBe("none");
+  await expect(background.locator("image")).toHaveAttribute(
+    "href",
+    /ascii-hand\.svg$/,
+  );
+  const dayOverlay = await background.locator("svg rect").getAttribute("fill");
   const firstFrame = await background
     .locator("[data-frame]")
     .getAttribute("data-frame");
@@ -279,9 +284,13 @@ test("fondos Remotion día/noche, preferencias de vidrio y accesibilidad", async
   await expect(page.locator(".sheet")).toHaveAttribute("data-glass", "dark");
   await expect(background.locator("image")).toHaveAttribute(
     "href",
-    /workshop-night\.png$/,
+    /ascii-hand\.svg$/,
   );
-  expect((await page.request.get("/backgrounds/workshop-night.png")).status()).toBe(
+  await expect(background.locator("svg rect")).not.toHaveAttribute(
+    "fill",
+    dayOverlay ?? "",
+  );
+  expect((await page.request.get("/backgrounds/ascii-hand.svg")).status()).toBe(
     200,
   );
   await page.getByLabel("Configuración", { exact: true }).click();

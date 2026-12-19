@@ -6,14 +6,16 @@ function Architecture() {
     { durationInFrames } = useVideoConfig();
   const phase = (frame / durationInFrames) * 2 * Math.PI;
   return (
-    <image
-      href={staticFile("backgrounds/ascii-hand.svg")}
-      x={-12 + Math.sin(phase) * 4}
-      y={-8 + Math.cos(phase) * 2}
-      width="1624"
-      height="1016"
-      preserveAspectRatio="xMidYMid slice"
-    />
+    <g data-frame={frame}>
+      <image
+        href={staticFile("backgrounds/ascii-hand.svg")}
+        x={-12 + Math.sin(phase) * 4}
+        y={-8 + Math.cos(phase) * 2}
+        width="1624"
+        height="1016"
+        preserveAspectRatio="xMidYMid slice"
+      />
+    </g>
   );
 }
 export function WorkshopScene({ theme }: { theme: SceneTheme }) {
