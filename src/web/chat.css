@@ -1259,6 +1259,7 @@ input::placeholder, textarea::placeholder { color: var(--aui-placeholder); }
 @media (prefers-reduced-motion: reduce) { .speak-eq i { animation: none; } }
 .chat-progress { font-family: var(--aui-font); }
 .chat-progress .progress-text { display: inline-flex; align-items: center; gap: 8px; }
+.chat-progress-orphan { color: var(--aui-warning); }
 
 /* ---- Fase 2: idea chips + esqueletos ---- */
 .idea-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
@@ -1338,7 +1339,8 @@ input::placeholder, textarea::placeholder { color: var(--aui-placeholder); }
 .composer-tray .text-button { margin-left: auto; flex: none; white-space: nowrap; }
 .composer-tray .tray-connect { margin-left: auto; border: 0; background: transparent; cursor: pointer; color: var(--aui-ink); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
 .composer-dictation { font-size: 12px; color: var(--aui-muted); margin: 4px 0 0; border-top: 1px dotted var(--aui-border-strong); padding-top: 5px; }
-.composer-hint { font-size: 11px; }
+.composer-hint { font-size: 11px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.composer-hint-orphan { color: var(--aui-warning); }
 @media (prefers-reduced-motion: reduce) { .composer-menu { transition: none; } }
 /* <=900px (al final para no preceder a la regla base): la caja del composer se
    apila en columna (textarea arriba, fila de controles debajo a todo el ancho). */

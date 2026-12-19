@@ -57,6 +57,9 @@ export interface ComposerProps {
   onSubmit: (e: FormEvent) => void;
   busy: boolean;
   hasActive?: boolean;
+  /** Run activo cuyo conector ya no está vivo; se muestra estado honesto. */
+  orphanReason?: string;
+  onReviewActive?: () => void;
   canSubmitProject: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   projects: { id: string; name: string }[];
@@ -101,6 +104,8 @@ export function Composer(props: ComposerProps) {
     onSubmit,
     busy,
     hasActive,
+    orphanReason,
+    onReviewActive,
     canSubmitProject,
     inputRef,
     projects,
@@ -675,12 +680,32 @@ export function Composer(props: ComposerProps) {
           </span>
         </div>
       </div>
-      {hasActive && (
-        <p className="composer-hint subtle">
-          Hay trabajo en curso en este chat: tu mensaje quedará en el historial y
-          se aplicará en el siguiente ciclo.
-        </p>
-      )}
+      {orphanReason ? (
+        <div className="composer-hint composer-hint-orphan subtle" role="status">
+          <span>
+            Sin conexión con tu equipo · ejecución huérfana. Si envías un mensaje,
+            Daedalus la cerrará y empezará un ciclo nuevo.
+          </span>
+          {onReviewActive && (
+            <button type="button" className="text-button" onClick={onReviewActive}>
+              Revisar
+            </button>
+          )}
+          <button type="button" className="text-button" onClick={onNewChat}>
+            Abrir chat nuevo
+          </button>
+        </div>
+      ) : hasActive ? (
+        <div className="composer-hint subtle" role="status">
+          <span>
+            Hay trabajo en curso en este chat: tu mensaje quedará en el historial y
+            se aplicará en el siguiente ciclo.
+          </span>
+          <button type="button" className="text-button" onClick={onNewChat}>
+            Abrir chat nuevo
+          </button>
+        </div>
+      ) : null}
       {showTray && (
         <div className="composer-tray">
           <button

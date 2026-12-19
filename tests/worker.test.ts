@@ -37,6 +37,8 @@ beforeAll(async () => {
         BUILD_ID: "test-build",
         BOOTSTRAP_HASH: digest("migration-test-secret"),
         BOOTSTRAP_EXPIRES: "2099-01-01T00:00:00Z",
+        MAINTENANCE_HASH: digest("maintenance-test-secret"),
+        MAINTENANCE_EXPIRES: "2099-01-01T00:00:00Z",
       },
     }),
     resourcePersistencePath: await mkdtemp(path.join(tmpdir(), "daedalus-resources-")),
@@ -285,4 +287,114 @@ it("reports the active Worker build even when the Durable Object retains old met
   } finally {
     await versionServer.dispose();
   }
+});
+it("la credencial de mantenimiento solo lee estado y purga chats conservando proyectos", async () => {
+  const namespace = await mf.getDurableObjectNamespace("WORKSPACE");
+  const stub = namespace.get(namespace.idFromName("owner-workspace"));
+  const ownerHeaders = {
+    "X-Daedalus-Principal": JSON.stringify({ role: "owner", id: "owner" }),
+    "Content-Type": "application/json",
+  };
+  const registered = await stub.fetch(
+    "https://internal/api/connector/register",
+    {
+      method: "POST",
+      headers: {
+        "X-Daedalus-Principal": JSON.stringify({ role: "connector", id: "device" }),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Equipo mantenimiento",
+        codex: true,
+        opencode: true,
+        projects: [{ id: "project", name: "Proyecto", rootLabel: "project" }],
+      }),
+    },
+  );
+  expect(registered.status).toBe(200);
+  const created = await stub.fetch("https://internal/api/sessions", {
+    method: "POST",
+    headers: ownerHeaders,
+    body: JSON.stringify({
+      projectId: "project",
+      title: "Chat a borrar",
+      idea: "Idea",
+    }),
+  });
+  expect(created.status).toBe(201);
+
+  const headers = {
+    Authorization: "Bearer maintenance-test-secret",
+    "Content-Type": "application/json",
+  };
+  const stateRes = await mf.dispatchFetch("https://daedalus.test/api/state", {
+    headers,
+  });
+  expect(stateRes.status).toBe(200);
+  const before = (await stateRes.json()) as {
+    sessions: unknown[];
+    projects: unknown[];
+  };
+  expect(before.sessions.length).toBeGreaterThanOrEqual(1);
+  expect(before.projects).toHaveLength(1);
+
+  expect(
+    (
+      await mf.dispatchFetch("https://daedalus.test/api/chat", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ projectId: "project", message: "hola" }),
+      })
+    ).status,
+  ).toBe(401);
+  expect(
+    (
+      await mf.dispatchFetch("https://daedalus.test/api/workspace/reset-chats", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ confirm: "incorrecto" }),
+      })
+    ).status,
+  ).toBe(400);
+  const reset = await mf.dispatchFetch(
+    "https://daedalus.test/api/workspace/reset-chats",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ confirm: "BORRAR TODOS LOS CHATS" }),
+    },
+  );
+  expect(reset.status).toBe(200);
+  const result = (await reset.json()) as {
+    removed: { sessions: number; runs: number };
+    kept: { projects: number; connectors: number; credentials: number };
+  };
+  expect(result.removed.sessions).toBeGreaterThanOrEqual(1);
+  expect(result.kept.projects).toBe(1);
+  expect(result.kept.connectors).toBe(1);
+  expect(result.kept.credentials).toBeGreaterThanOrEqual(1);
+
+  const afterRes = await mf.dispatchFetch("https://daedalus.test/api/state", {
+    headers,
+  });
+  const after = (await afterRes.json()) as {
+    sessions: unknown[];
+    runs: unknown[];
+    permissions: unknown[];
+    projects: unknown[];
+    connectors: unknown[];
+  };
+  expect(after.sessions).toEqual([]);
+  expect(after.runs).toEqual([]);
+  expect(after.permissions).toEqual([]);
+  expect(after.projects).toHaveLength(1);
+  expect(after.connectors).toHaveLength(1);
+
+  expect(
+    (
+      await mf.dispatchFetch("https://daedalus.test/api/state", {
+        headers: { Authorization: "Bearer invalid" },
+      })
+    ).status,
+  ).toBe(401);
 });

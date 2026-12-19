@@ -18,7 +18,10 @@ import {
   type VisualKind,
   type Workspace,
 } from "./model";
-import { canRetryPreflight } from "./run-state";
+import {
+  canRetryPreflight,
+  orphanedRunReason,
+} from "./run-state";
 
 export class DomainError extends Error {
   constructor(
@@ -189,7 +192,10 @@ export class Engine {
   idle(s: Session) {
     if (
       this.state.runs.some(
-        (r) => r.sessionId === s.id && activeStatuses.includes(r.status),
+        (r) =>
+          r.sessionId === s.id &&
+          activeStatuses.includes(r.status) &&
+          !orphanedRunReason(this.state, r),
       )
     )
       throw new DomainError(
@@ -270,9 +276,13 @@ export class Engine {
     this.event("session.created", "Idea creada", s.id);
     return s;
   }
+  /** Runs activos que de verdad bloquean el chat (no huérfanos). */
   hasActiveRuns(s: Session) {
     return this.state.runs.some(
-      (r) => r.sessionId === s.id && activeStatuses.includes(r.status),
+      (r) =>
+        r.sessionId === s.id &&
+        activeStatuses.includes(r.status) &&
+        !orphanedRunReason(this.state, r),
     );
   }
   reusableSession(projectId: string) {
@@ -382,6 +392,9 @@ export class Engine {
       );
       created = true;
     }
+    // Un chat viejo con runs huérfanos (conector muerto) no debe secuestrar el
+    // mensaje nuevo en una cola eterna: se cierran los huérfanos y sigue el ciclo.
+    this.resolveOrphans(session);
     if (this.hasActiveRuns(session)) {
       session.messages.push({
         id: id(),
@@ -616,7 +629,13 @@ export class Engine {
     const active = this.state.runs.filter(
       (r) => r.sessionId === s.id && activeStatuses.includes(r.status),
     );
-    if (active.some((r) => r.status === "uncertain")) {
+    if (
+      active.some(
+        (r) =>
+          r.status === "uncertain" &&
+          (r.kind === "task" || !orphanedRunReason(this.state, r)),
+      )
+    ) {
       s.phase = "paused";
       return;
     }
@@ -877,6 +896,7 @@ export class Engine {
   cancel(p: Principal, sessionId: string) {
     this.owner(p);
     const s = this.session(sessionId);
+    this.resolveOrphans(s);
     s.phase = "cancelled";
     this.touch(s);
     this.cancelQueued(s);
@@ -886,27 +906,174 @@ export class Engine {
       s.id,
     );
   }
-  recoverStale() {
-    const cutoff = Date.now() - 90000;
-    for (const c of this.state.connectors.filter(
-      (c) => Date.parse(c.lastSeen) < cutoff,
-    )) {
-      for (const r of this.state.runs.filter(
-        (r) =>
-          r.connectorId === c.id &&
-          ["running", "waiting_permission"].includes(r.status),
-      )) {
-        r.status = "uncertain";
-        const s = this.session(r.sessionId);
-        s.phase = "paused";
-        this.cancelQueued(s);
+  /**
+   * Cierra runs huérfanos de la sesión:
+   * - queued nunca reclamado -> cancelled (sin efectos secundarios) y tarea a pending.
+   * - running/waiting_permission -> uncertain con motivo/evento (evidencia conservada).
+   * - uncertain -> se conserva intacto para reconciliación del propietario.
+   */
+  resolveOrphans(s: Session) {
+    const at = Date.now();
+    let resolved = 0;
+    for (const r of this.state.runs) {
+      if (r.sessionId !== s.id || !activeStatuses.includes(r.status)) continue;
+      const reason = orphanedRunReason(this.state, r, at);
+      if (!reason) continue;
+      resolved++;
+      if (r.status !== "uncertain") this.markOrphan(r, reason, at);
+    }
+    return resolved;
+  }
+  private markOrphan(r: AgentRun, reason: string, at: number) {
+    const stamp = new Date(at).toISOString();
+    const s = this.state.sessions.find((x) => x.id === r.sessionId);
+    if (r.status === "queued") {
+      r.status = "cancelled";
+      r.error = reason;
+      r.finishedAt = stamp;
+      if (!s) return;
+      const task = s.tasks.find((t) => t.runId === r.id);
+      if (task) {
+        task.runId = undefined;
+        task.status = "pending";
+      }
+      if (!["cancelled", "completed"].includes(s.phase)) s.phase = "paused";
+      this.touch(s);
+      this.event(
+        "run.orphaned",
+        `Ejecución huérfana cancelada: ${reason}`,
+        s.id,
+        r.id,
+      );
+      return;
+    }
+    if (r.status === "running" || r.status === "waiting_permission") {
+      r.status = "uncertain";
+      r.error = reason;
+      r.finishedAt ??= stamp;
+      this.state.permissions
+        .filter((x) => x.runId === r.id && !x.decision)
+        .forEach((x) => (x.decision = "decline"));
+      if (s) {
+        const task = s.tasks.find((t) => t.id === r.taskId && t.runId === r.id);
+        if (task) task.status = "failed";
+        if (s.phase !== "cancelled") {
+          s.phase = "paused";
+          this.touch(s);
+        }
         this.event(
           "run.uncertain",
           "Conector desconectado; no se repetirá la ejecución automáticamente.",
-          r.sessionId,
+          s.id,
           r.id,
         );
       }
     }
+  }
+  /** Acción «Cancelar y continuar»: cierra huérfanos y drena mensajes en cola. */
+  recoverSession(p: Principal, sessionId: string) {
+    this.owner(p);
+    const s = this.session(sessionId);
+    if (s.archivedAt || s.deletedAt)
+      throw new DomainError(409, "Ese chat está archivado o en la papelera.");
+    if (s.phase === "cancelled")
+      throw new DomainError(
+        409,
+        "El chat está cancelado; envía un mensaje nuevo para continuar.",
+      );
+    const resolved = this.resolveOrphans(s);
+    let discarded = 0;
+    for (const r of this.state.runs) {
+      if (r.sessionId !== s.id || r.status !== "uncertain") continue;
+      if (r.kind !== "planning") continue;
+      if (!orphanedRunReason(this.state, r)) continue;
+      r.status = "failed";
+      r.error ??= "Planeación huérfana descartada por el propietario.";
+      r.finishedAt ??= new Date().toISOString();
+      this.event(
+        "run.reconciled",
+        "Planeación huérfana descartada por el propietario.",
+        s.id,
+        r.id,
+      );
+      discarded++;
+    }
+    if (s.phase === "planning" && !this.hasActiveRuns(s)) s.phase = "paused";
+    const before = this.state.runs.length;
+    this.drainQueued(s);
+    const run = this.state.runs.length > before ? this.state.runs.at(-1)! : null;
+    if (resolved || discarded || run)
+      this.event(
+        "session.orphans_recovered",
+        resolved || discarded
+          ? "Ejecuciones huérfanas cerradas; el chat queda listo para continuar."
+          : "Mensajes en cola movidos a un ciclo nuevo.",
+        s.id,
+      );
+    return { resolved: resolved + discarded, run };
+  }
+  recoverStale() {
+    const at = Date.now();
+    for (const r of this.state.runs) {
+      if (!activeStatuses.includes(r.status)) continue;
+      const reason = orphanedRunReason(this.state, r, at);
+      if (!reason) continue;
+      if (r.status === "uncertain") {
+        // Nunca se altera la evidencia de una reconciliación pendiente; solo
+        // se evita que la sesión siga anunciando "Planeando" si quedó huérfana.
+        const s = this.state.sessions.find((x) => x.id === r.sessionId);
+        if (s && s.phase === "planning") {
+          s.phase = "paused";
+          this.touch(s);
+        }
+        continue;
+      }
+      this.markOrphan(r, reason, at);
+    }
+  }
+  /**
+   * Purga de mantenimiento: borra todos los chats y su estado dependiente,
+   * conservando proyectos, conectores, credenciales, motores y publicaciones
+   * globales (repository/bootstrap). Solo owner (o credencial de mantenimiento
+   * que el Worker traduce a owner).
+   */
+  resetChats(p: Principal) {
+    this.owner(p);
+    const removed = {
+      sessions: this.state.sessions.length,
+      runs: this.state.runs.length,
+      permissions: this.state.permissions.length,
+      visuals: (this.state.visuals ?? []).length,
+      artifacts: this.state.artifacts.length,
+      releases: this.state.releases.filter(
+        (r) => !["repository", "bootstrap"].includes(r.kind ?? "agents"),
+      ).length,
+      events: this.state.events.filter((e) => e.sessionId || e.runId).length,
+    };
+    this.state.sessions = [];
+    this.state.runs = [];
+    this.state.permissions = [];
+    this.state.visuals = [];
+    this.state.artifacts = [];
+    this.state.events = this.state.events.filter(
+      (e) => !e.sessionId && !e.runId,
+    );
+    this.state.releases = this.state.releases.filter((r) =>
+      ["repository", "bootstrap"].includes(r.kind ?? "agents"),
+    );
+    this.event(
+      "workspace.chats_reset",
+      `Todos los chats fueron borrados (${removed.sessions} sesiones, ${removed.runs} ejecuciones); se conservaron proyectos, conectores, credenciales y ajustes.`,
+    );
+    return {
+      removed,
+      kept: {
+        projects: this.state.projects.length,
+        connectors: this.state.connectors.length,
+        credentials: this.state.credentials.length,
+        engines: !!this.state.engines,
+        globalReleases: this.state.releases.length,
+      },
+    };
   }
 }

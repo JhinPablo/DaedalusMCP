@@ -5,6 +5,7 @@ import {
   type Workspace,
 } from "../shared/model";
 import { runLabels } from "./format";
+import { orphanedRunReason } from "../shared/run-state";
 
 export type ActivitySectionId = "plan" | "build" | "review" | "conversation";
 export type ActivityEntryKind =
@@ -172,6 +173,7 @@ export function buildActivityLog(state: Workspace, session: Session): ActivityLo
         : run.kind === "review"
           ? "Revisor"
           : "Constructor";
+    const missingConnector = !!orphanedRunReason(state, run);
     entries.push({
       id: `run:${run.id}`,
       kind: "run",
@@ -180,7 +182,10 @@ export function buildActivityLog(state: Workspace, session: Session): ActivityLo
       actor,
       markId: `${run.kind}:${session.id}`,
       markLabel: run.model ?? actor,
-      working: ACTIVE.has(run.status) && run.status !== "uncertain",
+      working:
+        ACTIVE.has(run.status) &&
+        run.status !== "uncertain" &&
+        !missingConnector,
       text: runText(run, session),
       at: validAt(run.finishedAt ?? run.startedAt ?? run.createdAt),
       detail: run.output ? firstLine(run.output, 2000) : undefined,
@@ -188,7 +193,11 @@ export function buildActivityLog(state: Workspace, session: Session): ActivityLo
       ...(diff ? { diff } : {}),
       status: run.status,
       runId: run.id,
-      ...(run.status === "waiting_permission" ? { needsUser: true, target: "activity" as const } : {}),
+      ...(missingConnector
+        ? { needsUser: true, target: "activity" as const }
+        : run.status === "waiting_permission"
+          ? { needsUser: true, target: "activity" as const }
+          : {}),
     });
   }
 

@@ -13,8 +13,10 @@ import {
 } from "./releases";
 import { z } from "zod";
 import { Engine, DomainError, digest } from "../shared/engine";
+import { orphanedRunReason } from "../shared/run-state";
 import {
   chatImagesSchema,
+  currentVersion,
   engineSelectionInput,
   modelOptionSchema,
   normalizeWorkspace,
@@ -189,17 +191,8 @@ export class Service {
     }
   }
   view(p: Principal) {
-    const before = this.repo.read();
-    if (
-      before.runs.some(
-        (r) =>
-          ["running", "waiting_permission"].includes(r.status) &&
-          before.connectors.some(
-            (c) =>
-              c.id === r.connectorId && Date.parse(c.lastSeen) < Date.now() - 90000,
-          ),
-      )
-    )
+    const before = normalizeWorkspace(this.repo.read());
+    if (before.runs.some((r) => orphanedRunReason(before, r)))
       this.mutate((e) => e.recoverStale());
     const s = structuredClone(normalizeWorkspace(this.repo.read()));
     s.credentials = s.credentials.map((c) => ({ ...c, hash: "" }));
@@ -214,6 +207,18 @@ export class Service {
         method = request.method;
       if (p.role === "migration")
         throw new DomainError(403, "Credencial exclusiva de migración inicial.");
+      if (
+        p.role === "maintenance" &&
+        !(
+          method === "POST" &&
+          path === "/api/workspace/reset-chats"
+        ) &&
+        !(method === "GET" && path === "/api/state")
+      )
+        throw new DomainError(
+          403,
+          "Credencial de mantenimiento limitada a la purga de chats.",
+        );
       if (p.role === "publisher" && !path.startsWith("/api/releases"))
         throw new DomainError(
           403,
@@ -427,8 +432,20 @@ export class Service {
             );
         }
       }
-      if (method === "GET" && path === "/api/state") return Response.json(this.view(p));
+      if (method === "GET" && path === "/api/state")
+        return Response.json(this.view(p.role === "maintenance" ? { role: "owner", id: p.id } : p));
       if (method === "GET" && path === "/api/identity") return Response.json(p);
+      if (method === "POST" && path === "/api/workspace/reset-chats") {
+        if (p.role !== "owner" && p.role !== "maintenance")
+          throw new DomainError(403, "Solo el propietario puede purgar los chats.");
+        z.object({ confirm: z.literal("BORRAR TODOS LOS CHATS") }).parse(
+          await readJson(request),
+        );
+        const summary = this.mutate((e) =>
+          e.resetChats({ role: "owner", id: p.id }),
+        );
+        return Response.json({ ok: true, ...summary });
+      }
       if (method === "POST" && path === "/api/chat") {
         const body = z
           .object({
@@ -749,9 +766,16 @@ export class Service {
           r.status = body.outcome;
           r.output += "\n\nReconciliación del propietario: " + body.evidence;
           const s = e.session(r.sessionId);
-          const task = s.tasks.find((t) => t.id === r.taskId);
+          const task = s.tasks.find(
+            (t) => t.id === r.taskId && t.runId === r.id,
+          );
           if (task) task.status = body.outcome === "completed" ? "completed" : "failed";
-          if (r.kind === "review" && body.outcome === "completed")
+          if (
+            r.kind === "review" &&
+            body.outcome === "completed" &&
+            r.approvedVersion === currentVersion(s)?.version &&
+            r.approvedDigest === currentVersion(s)?.digest
+          )
             s.phase = "completed";
           e.state.permissions
             .filter((p) => p.runId === r.id && !p.decision)
@@ -799,7 +823,7 @@ export class Service {
         );
       }
       const sessionRoute = path.match(
-        /^\/api\/sessions\/([^/]+)\/(plan|proposal|decision|branch|node|cancel|resume|rename|archive|restore|trash|pin)$/,
+        /^\/api\/sessions\/([^/]+)\/(plan|proposal|decision|branch|node|cancel|resume|recover|rename|archive|restore|trash|pin)$/,
       );
       if (method === "POST" && sessionRoute) {
         const sessionId = sessionRoute[1],
@@ -859,6 +883,14 @@ export class Service {
           if (action === "restore") return e.restoreSession(p, sessionId);
           if (action === "trash") return e.trashSession(p, sessionId);
           if (action === "cancel") return e.cancel(p, sessionId);
+          if (action === "recover") {
+            const recovered = e.recoverSession(p, sessionId);
+            return {
+              ok: true,
+              resolved: recovered.resolved,
+              runId: recovered.run?.id ?? null,
+            };
+          }
           if (action === "branch") {
             const data = z
               .object({ parentId: short, title: short, content: text })

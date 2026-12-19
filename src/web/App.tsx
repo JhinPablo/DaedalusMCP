@@ -56,6 +56,7 @@ import { PermissionCard } from "./PermissionCard";
 import { EngineSelector } from "./EngineSelector";
 import { UsagePanel } from "./UsagePanel";
 import { waitingItems, type WaitingItem } from "../shared/notifications";
+import { connectorIsLive, orphanedRunReason, runConnectorId } from "../shared/run-state";
 import { phaseLabels, relativeTime, stamp } from "./format";
 import { ActivityLogCard } from "./ActivityCard";
 import {
@@ -261,31 +262,58 @@ export function App() {
           updatedAt: catalogConnector.lastSeen,
         }
       : undefined);
+  const activeRuns = runs.filter((r) =>
+    ["queued", "running", "waiting_permission", "uncertain"].includes(r.status),
+  );
+  const orphanRun = state
+    ? activeRuns.find((r) => orphanedRunReason(state, r))
+    : undefined;
+  const orphanReason =
+    state && orphanRun ? orphanedRunReason(state, orphanRun) : undefined;
+  const blockingRuns = state
+    ? activeRuns.filter((r) => !orphanedRunReason(state, r))
+    : [];
+  const hasActive = activeRuns.length > 0;
+  const hasBlocking = blockingRuns.length > 0;
+  const orphanBanner = !!orphanRun && !hasBlocking && (
+    !session ||
+    session.phase === "paused" ||
+    session.phase === "planning" ||
+    orphanRun.status !== "uncertain"
+  );
   const progressRun =
-    runs.find((r) => r.status === "waiting_permission") ??
-    runs.find((r) =>
-      ["queued", "running", "uncertain"].includes(r.status),
-    );
+    blockingRuns.find((r) => r.status === "waiting_permission") ??
+    blockingRuns.find((r) => ["queued", "running"].includes(r.status)) ??
+    blockingRuns.find((r) => r.status === "uncertain");
+  const progressConnectorOnline =
+    state && progressRun
+      ? connectorIsLive(state, runConnectorId(state, progressRun))
+      : true;
   const progressLabel = progressRun
-    ? progressRun.status === "waiting_permission"
-      ? "Esperando tu permiso"
-      : progressRun.kind === "planning"
-        ? "Planeando"
-        : progressRun.kind === "review"
-          ? "Revisando"
-          : "Ejecutando"
+    ? progressRun.status === "uncertain"
+      ? "Esperando tu revisión"
+      : !progressConnectorOnline
+        ? "Sin conexión con tu equipo · esperando conector"
+        : progressRun.status === "waiting_permission"
+          ? "Esperando tu permiso"
+          : progressRun.kind === "planning"
+            ? "Planeando"
+            : progressRun.kind === "review"
+              ? "Revisando"
+              : "Ejecutando"
     : "Ejecutando";
   const progressStart = progressRun?.startedAt ?? progressRun?.createdAt;
-  const progressElapsed = progressStart
-    ? Math.max(0, Math.round((Date.now() - Date.parse(progressStart)) / 1000))
-    : null;
+  const progressElapsed =
+    progressRun &&
+    progressRun.status !== "uncertain" &&
+    progressConnectorOnline &&
+    progressStart
+      ? Math.max(0, Math.round((Date.now() - Date.parse(progressStart)) / 1000))
+      : null;
   const selectedNode = session?.nodes.find((n) => n.id === selected);
   const pending = state?.permissions.filter((p) => !p.decision) ?? [];
   const anyOnline = state?.connectors.some(
     (c) => Date.now() - Date.parse(c.lastSeen) < 45000,
-  );
-  const hasActive = runs.some((r) =>
-    ["queued", "running", "waiting_permission", "uncertain"].includes(r.status),
   );
   const executionApproved = session?.approvals.some(
     (a) =>
@@ -297,7 +325,7 @@ export function App() {
   const canResume =
     session?.phase === "paused" &&
     executionApproved &&
-    !hasActive &&
+    !hasBlocking &&
     !session.tasks.some((t) => t.status === "failed");
   function resumePlan() {
     if (!session || !canResume) return;
@@ -728,7 +756,7 @@ export function App() {
                             <button
                               className="text-button"
                               onClick={() => setModal("edit")}
-                              disabled={hasActive}
+                              disabled={hasBlocking}
                             >
                               <FileText size={14} />
                               Editar plan
@@ -1006,31 +1034,65 @@ export function App() {
                                 }}
                               />
                             )}
-                            {hasActive && (
-                              <div className="chat-progress" role="status">
-                                <span className="progress-text">
-                                  <AgentMark
-                                    id={
-                                      progressRun
-                                        ? `${progressRun.kind}:${session?.id ?? "new"}`
-                                        : `assistant:${session?.id ?? "new"}`
-                                    }
-                                    label={progressLabel}
-                                    working
-                                    size={16}
-                                  />
-                                  {progressLabel}
-                                  {progressElapsed != null &&
-                                    !Number.isNaN(progressElapsed) &&
-                                    ` · ${progressElapsed}s`}
-                                </span>
-                                <button
-                                  className="text-button"
-                                  onClick={() => setSupportPanel("activity")}
+                            {hasActive && (hasBlocking || orphanBanner) && (
+                              orphanBanner ? (
+                                <div
+                                  className="chat-progress chat-progress-orphan"
+                                  role="status"
                                 >
-                                  Ver actividad
-                                </button>
-                              </div>
+                                  <span className="progress-text">
+                                    <WarningIcon size={16} />
+                                    Sin conexión con tu equipo · ejecución huérfana
+                                  </span>
+                                  <button
+                                    className="text-button"
+                                    onClick={() => setSupportPanel("activity")}
+                                  >
+                                    Revisar
+                                  </button>
+                                  {session && (
+                                    <button
+                                      className="text-button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        safe(() =>
+                                          act(
+                                            "/sessions/" + session.id + "/recover",
+                                            {},
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      Cancelar y continuar
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="chat-progress" role="status">
+                                  <span className="progress-text">
+                                    <AgentMark
+                                      id={
+                                        progressRun
+                                          ? `${progressRun.kind}:${session?.id ?? "new"}`
+                                          : `assistant:${session?.id ?? "new"}`
+                                      }
+                                      label={progressLabel}
+                                      working={progressRun?.status !== "uncertain" && progressConnectorOnline}
+                                      size={16}
+                                    />
+                                    {progressLabel}
+                                    {progressElapsed != null &&
+                                      !Number.isNaN(progressElapsed) &&
+                                      ` · ${progressElapsed}s`}
+                                  </span>
+                                  <button
+                                    className="text-button"
+                                    onClick={() => setSupportPanel("activity")}
+                                  >
+                                    Ver actividad
+                                  </button>
+                                </div>
+                              )
                             )}
                             {runs.filter((r) => r.kind === "planning").at(-1)
                               ?.status === "failed" && (
@@ -1098,7 +1160,9 @@ export function App() {
                         onChange={setMessage}
                         onSubmit={(e) => safe(() => send(e))}
                         busy={busy}
-                        hasActive={hasActive}
+                        hasActive={hasBlocking}
+                        orphanReason={orphanBanner ? orphanReason : undefined}
+                        onReviewActive={() => setSupportPanel("activity")}
                         canSubmitProject={!!targetProject}
                         inputRef={chatInput}
                         projects={state.projects}
@@ -1296,7 +1360,7 @@ export function App() {
                                 ))}
                               </>
                             )}
-                            {session && hasActive && (
+                            {session && activeRuns.length > 0 && (
                               <button
                                 onClick={() =>
                                   safe(() =>
@@ -1382,11 +1446,11 @@ export function App() {
                                     className="prompt-editor"
                                     value={draft}
                                     onChange={(e) => setDraft(e.target.value)}
-                                    readOnly={hasActive}
+                                    readOnly={hasBlocking}
                                   />
                                   {draft !== version.proposal.prompt && (
                                     <button
-                                      disabled={busy || hasActive || !draft.trim()}
+                                      disabled={busy || hasBlocking || !draft.trim()}
                                       onClick={() =>
                                         safe(() =>
                                           act(
@@ -1516,7 +1580,7 @@ export function App() {
                               version &&
                               !selectedNode &&
                               supportPanel === "proposal" &&
-                              !hasActive &&
+                              !hasBlocking &&
                               !session.approvals.some(
                                 (a) =>
                                   a.milestone === "execution" &&
@@ -1598,7 +1662,7 @@ export function App() {
                         {session.tasks.filter((t) => t.status === "completed").length} /{" "}
                         {session.tasks.length} tareas completadas
                       </span>
-                      {hasActive && (
+                      {activeRuns.length > 0 && (
                         <button
                           onClick={() =>
                             safe(() => act("/sessions/" + session.id + "/cancel", {}))
@@ -2019,7 +2083,9 @@ function Connections({
   const [label, setLabel] = useState("Mi equipo"),
     [role, setRole] = useState<"connector" | "mcp">("connector"),
     [token, setToken] = useState(""),
-    [copied, setCopied] = useState(false);
+    [copied, setCopied] = useState(false),
+    [resetText, setResetText] = useState(""),
+    [resetDone, setResetDone] = useState("");
   return (
     <section className="content-page connections">
       <div className="connection-grid">
@@ -2212,6 +2278,44 @@ function Connections({
               )}
             </div>
           ))}
+        </div>
+      </div>
+      <div className="connection-grid">
+        <div>
+          <h2>Mantenimiento</h2>
+          <p>
+            Borrar todos los chats elimina sesiones, ejecuciones, permisos,
+            visuals, artefactos y eventos de chats. Conserva proyectos,
+            conectores, credenciales, motores y ajustes. Es irreversible.
+          </p>
+        </div>
+        <div>
+          <label>
+            Escribe BORRAR TODOS LOS CHATS para confirmar
+            <input
+              value={resetText}
+              onChange={(e) => setResetText(e.target.value)}
+              autoComplete="off"
+            />
+          </label>
+          <button
+            disabled={busy || resetText !== "BORRAR TODOS LOS CHATS"}
+            onClick={() => {
+              void act("/workspace/reset-chats", { confirm: resetText })
+                .then((r) => {
+                  const removed = (r as { removed?: { sessions?: number } })
+                    .removed;
+                  setResetText("");
+                  setResetDone(
+                    `Chats borrados: ${removed?.sessions ?? 0} sesiones.`,
+                  );
+                })
+                .catch(() => {});
+            }}
+          >
+            <Square size={14} /> Borrar todos los chats
+          </button>
+          {resetDone && <p role="status">{resetDone}</p>}
         </div>
       </div>
     </section>

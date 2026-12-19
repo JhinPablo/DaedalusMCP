@@ -497,7 +497,7 @@ export interface Workspace {
   releases: ReleaseCandidate[];
   visuals: SessionVisual[];
 }
-export type Role = "owner" | "connector" | "mcp" | "ci" | "migration" | "publisher";
+export type Role = "owner" | "connector" | "mcp" | "ci" | "migration" | "publisher" | "maintenance";
 export interface Principal {
   role: Role;
   id: string;
