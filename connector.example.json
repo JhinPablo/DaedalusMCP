@@ -3,6 +3,7 @@
   "name": "Mi estación de trabajo",
   "tokenEnv": "DAEDALUS_CONNECTOR_TOKEN",
   "codexCommand": "codex",
+  "builderEngine": "opencode",
   "opencodeUrl": "http://127.0.0.1:4096",
   "opencodeModel": "deepseek-v4.1-flash",
   "opencodeVariant": "high",

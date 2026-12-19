@@ -6,6 +6,7 @@ export const configSchema = z.object({
   name: z.string().default("Equipo local"),
   tokenEnv: z.string().default("DAEDALUS_CONNECTOR_TOKEN"),
   codexCommand: z.string().default("codex"),
+  builderEngine: z.enum(["codex", "opencode"]).default("codex"),
   opencodeUrl: z.string().url().default("http://127.0.0.1:4096"),
   opencodeModel: z.string().min(1).max(200).default("deepseek-v4.1-flash"),
   opencodeVariant: z.string().min(1).max(40).optional(),

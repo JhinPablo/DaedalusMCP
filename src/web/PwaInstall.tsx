@@ -5,6 +5,10 @@ interface InstallEvent extends Event {
 }
 export function PwaInstall() {
   const [install, setInstall] = useState<InstallEvent>();
+  const standalone =
+    typeof window !== "undefined" &&
+    (matchMedia("(display-mode: standalone)").matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true);
   useEffect(() => {
     const handler = (event: Event) => {
       event.preventDefault();
@@ -18,6 +22,12 @@ export function PwaInstall() {
       window.removeEventListener("appinstalled", done);
     };
   }, []);
+  if (standalone)
+    return (
+      <div>
+        <small>Daedalus ya está instalada en este dispositivo.</small>
+      </div>
+    );
   return (
     <div>
       {install ? (

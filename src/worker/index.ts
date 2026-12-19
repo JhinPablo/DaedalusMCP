@@ -8,7 +8,7 @@ import { digest, DomainError } from "../shared/engine";
 import { normalizeWorkspace, type Workspace, activeStatuses } from "../shared/model";
 import { handleMcp } from "../server/mcp";
 import { PushDelivery } from "./push";
-import { workspaceNotices } from "../web/notifications";
+import { workspaceNotices } from "../shared/notifications";
 
 export interface Env {
   WORKSPACE: DurableObjectNamespace<WorkspaceObject>;
@@ -22,6 +22,8 @@ export interface Env {
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
   OWNER_EMAIL: string;
+  MAINTENANCE_HASH?: string;
+  MAINTENANCE_EXPIRES?: string;
 }
 const accessKeys = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 export class WorkspaceObject extends DurableObject<Env> {
@@ -202,6 +204,17 @@ export default {
       let principal: Principal | null = null;
       const bearer = request.headers.get("authorization");
       if (
+        bearer?.startsWith("Bearer ") &&
+        ["production", "staging"].includes(env.ENVIRONMENT) &&
+        env.MAINTENANCE_HASH &&
+        Date.parse(env.MAINTENANCE_EXPIRES ?? "") > Date.now() &&
+        digest(bearer.slice(7)) === env.MAINTENANCE_HASH &&
+        ((url.pathname === "/api/workspace/reset-chats" &&
+          request.method === "POST") ||
+          (url.pathname === "/api/state" && request.method === "GET"))
+      )
+        principal = { role: "maintenance", id: "maintenance" };
+      else if (
         bearer?.startsWith("Bearer ") &&
         url.pathname === "/api/migration" &&
         ["production", "staging"].includes(env.ENVIRONMENT) &&

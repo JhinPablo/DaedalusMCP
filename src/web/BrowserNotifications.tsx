@@ -10,6 +10,7 @@ import {
   testPush,
 } from "./pwa";
 import { PwaInstall } from "./PwaInstall";
+type PushState = "idle" | "connecting" | "connected" | "failed";
 export function BrowserNotifications({
   state,
   openSession,
@@ -18,6 +19,7 @@ export function BrowserNotifications({
   openSession: (id: string) => void;
 }) {
   const supported = typeof Notification !== "undefined" && window.isSecureContext;
+  const pushSupported = typeof window !== "undefined" && "PushManager" in window;
   const [enabled, setEnabled] = useState(() =>
     readLocal("notifications-enabled", false),
   );
@@ -26,6 +28,9 @@ export function BrowserNotifications({
   );
   const [sound, setSound] = useState(() => readLocal("notifications-sound", true));
   const [push, setPush] = useState(false),
+    [pushState, setPushState] = useState<PushState>(() =>
+      pushSupported ? "idle" : "failed",
+    ),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const seen = useRef(new Set<string>(readLocal<string[]>("notification-seen", []))),
@@ -33,20 +38,33 @@ export function BrowserNotifications({
     navigate = useRef(openSession);
   navigate.current = openSession;
   useEffect(() => {
-    if (!enabled || permission !== "granted" || !("PushManager" in window)) return;
+    if (!enabled || permission !== "granted") return;
+    if (!pushSupported) {
+      setPush(false);
+      setPushState("failed");
+      return;
+    }
     let disposed = false;
+    setPushState("connecting");
     void subscribePush(sound)
       .then(() => {
-        if (!disposed) setPush(true);
+        if (disposed) return;
+        setPush(true);
+        setPushState("connected");
+        setError("");
       })
       .catch(() => {
-        if (!disposed)
-          setError("Push sin conexión. Reintenta al recuperar la conexión.");
+        if (disposed) return;
+        setPush(false);
+        setPushState("failed");
+        setError(
+          "Push sin conexión. Los avisos locales seguirán activos en este dispositivo.",
+        );
       });
     return () => {
       disposed = true;
     };
-  }, [enabled, permission, sound]);
+  }, [enabled, permission, sound, pushSupported]);
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
     const handler = (event: MessageEvent) => {
@@ -57,13 +75,20 @@ export function BrowserNotifications({
         navigate.current(event.data.sessionId);
       if (
         event.data?.type === "daedalus-notice" &&
-        enabled &&
-        sound &&
-        document.visibilityState === "visible" &&
-        !seen.current.has(event.data.id)
+        typeof event.data.id === "string"
       ) {
-        seen.current.add(event.data.id);
-        void notificationTone().catch(() => {});
+        const fresh = !seen.current.has(event.data.id);
+        if (fresh) {
+          seen.current.add(event.data.id);
+          writeLocal("notification-seen", [...seen.current].slice(-500));
+        }
+        if (
+          fresh &&
+          enabled &&
+          sound &&
+          document.visibilityState === "visible"
+        )
+          void notificationTone().catch(() => {});
       }
     };
     navigator.serviceWorker.addEventListener("message", handler);
@@ -82,12 +107,26 @@ export function BrowserNotifications({
         if (!n.id.startsWith("permission:")) seen.current.add(n.id);
       return;
     }
-    if (push || "PushManager" in window) return;
+    if (pushSupported && pushState !== "failed") return;
     let disposed = false;
     void (async () => {
       let registration: ServiceWorkerRegistration | undefined;
       try {
-        registration = await registerPwa();
+        registration = await new Promise<ServiceWorkerRegistration | undefined>(
+          (resolve, reject) => {
+            const timeout = setTimeout(() => resolve(undefined), 4000);
+            registerPwa().then(
+              (value) => {
+                clearTimeout(timeout);
+                resolve(value);
+              },
+              (reason) => {
+                clearTimeout(timeout);
+                reject(reason);
+              },
+            );
+          },
+        );
       } catch {
         /* Desktop notification fallback. */
       }
@@ -97,6 +136,8 @@ export function BrowserNotifications({
         const options = {
           body: n.body,
           tag: n.id,
+          icon: "/icons/icon-192.png",
+          badge: "/icons/badge.png",
           silent: !sound || document.visibilityState === "visible",
           data: { sessionId: n.sessionId },
         };
@@ -121,24 +162,59 @@ export function BrowserNotifications({
     return () => {
       disposed = true;
     };
-  }, [state, enabled, permission, supported, push, sound]);
+  }, [
+    state,
+    enabled,
+    permission,
+    supported,
+    pushSupported,
+    pushState,
+    sound,
+  ]);
+  useEffect(() => {
+    if (!supported || typeof Notification === "undefined") return;
+    const sync = () => {
+      const next = Notification.permission;
+      setPermission(next);
+      if (next !== "granted") {
+        setPush(false);
+        setPushState(pushSupported ? "idle" : "failed");
+        setEnabled(false);
+        writeLocal("notifications-enabled", false);
+      }
+    };
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [supported, pushSupported]);
   async function toggle() {
     setBusy(true);
     setError("");
     try {
       if (enabled && permission === "granted") {
-        if ("PushManager" in window) await unsubscribePush();
         setEnabled(false);
         setPush(false);
+        setPushState(pushSupported ? "idle" : "failed");
         writeLocal("notifications-enabled", false);
+        if (pushSupported) {
+          try {
+            await unsubscribePush();
+          } catch {
+            setError(
+              "Avisos locales pausados, pero no se pudo eliminar la suscripción push. Reintenta al recuperar la conexión.",
+            );
+          }
+        }
         return;
       }
       if (sound) void notificationTone().catch(() => {});
+      if (typeof Notification === "undefined") return;
       const result = await Notification.requestPermission();
       setPermission(result);
       if (result === "granted") {
-        if ("PushManager" in window) await subscribePush(sound);
-        setPush("PushManager" in window);
         setEnabled(true);
         writeLocal("notifications-enabled", true);
       }
@@ -171,7 +247,9 @@ export function BrowserNotifications({
             ? "Notificaciones bloqueadas: habilítalas en los ajustes del sitio."
             : push
               ? "Push conectado: avisos de permisos, resultados y previews incluso con el panel cerrado."
-              : "Activa los avisos en este dispositivo. En iPhone instala la app en la pantalla de inicio."}
+              : enabled && pushState === "failed"
+                ? "Avisos locales activos en este dispositivo. Push no disponible: con el panel cerrado no llegarán avisos."
+                : "Activa los avisos en este dispositivo. En iPhone instala la app en la pantalla de inicio."}
       </small>
       <label>
         <input

@@ -35,9 +35,9 @@ it("limita rutas por componentes y no por prefijos", () => {
 });
 it("interpreta el proveedor y el modelo de OpenCode", () => {
   expect(modelRef("deepseek-v4.1-flash")).toEqual({
-    providerID: "opencode",
+    providerID: "opencode-go",
     modelID: "deepseek-v4.1-flash",
-    label: "opencode/deepseek-v4.1-flash",
+    label: "opencode-go/deepseek-v4.1-flash",
   });
   expect(modelRef("opencode-go/deepseek-v4.1-flash")).toEqual({
     providerID: "opencode-go",
@@ -46,31 +46,49 @@ it("interpreta el proveedor y el modelo de OpenCode", () => {
   });
 });
 it("acepta un modelo DeepSeek de pago disponible en el catálogo", async () => {
-  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json({
-      providers: [
-        {
-          id: "opencode",
-          models: {
-            "deepseek-v4.1-flash": {
-              name: "DeepSeek V4.1 Flash",
-              cost: { input: 0.3, output: 1.2 },
-              variants: { low: {}, high: {}, max: {} },
+  const fetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () =>
+      Response.json({
+        providers: [
+          {
+            id: "opencode-go",
+            models: {
+              "deepseek-v4.1-flash": {
+                name: "DeepSeek V4.1 Flash",
+                cost: { input: 0.3, output: 1.2 },
+                variants: { low: {}, high: {}, max: {} },
+              },
             },
           },
-        },
-      ],
-    }),
-  );
+        ],
+      }),
+    );
   try {
     await expect(
-      new OpenCodeClient("http://127.0.0.1:4096", "deepseek-v4.1-flash").available(),
+      new OpenCodeClient(
+        "http://127.0.0.1:4096",
+        "opencode-go/deepseek-v4.1-flash",
+        undefined,
+        "high",
+      ).available(),
     ).resolves.toMatchObject([
       expect.objectContaining({
         id: "deepseek-v4.1-flash",
-        providerID: "opencode",
+        providerID: "opencode-go",
         variants: ["low", "high", "max"],
       }),
+    ]);
+    // El modelo sin prefijo se resuelve bajo opencode-go.
+    await expect(
+      new OpenCodeClient(
+        "http://127.0.0.1:4096",
+        "deepseek-v4.1-flash",
+        undefined,
+        "high",
+      ).available(),
+    ).resolves.toMatchObject([
+      expect.objectContaining({ id: "deepseek-v4.1-flash", providerID: "opencode-go" }),
     ]);
   } finally {
     fetchMock.mockRestore();
@@ -78,7 +96,7 @@ it("acepta un modelo DeepSeek de pago disponible en el catálogo", async () => {
 });
 it("rechaza modelos gratuitos y modelos ausentes del catálogo", async () => {
   await expect(
-    new OpenCodeClient("http://127.0.0.1:4096", "deepseek-v4.1-flash-free").available(),
+    new OpenCodeClient("http://127.0.0.1:4096", "opencode/deepseek-v4.1-flash-free").available(),
   ).rejects.toThrow("gratuito");
   const fetchMock = vi
     .spyOn(globalThis, "fetch")
@@ -89,6 +107,69 @@ it("rechaza modelos gratuitos y modelos ausentes del catálogo", async () => {
     ).rejects.toThrow("no está disponible");
   } finally {
     fetchMock.mockRestore();
+  }
+});
+it("no acepta el proveedor gratuito opencode ni variantes ausentes", async () => {
+  const fetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(
+      Response.json({
+        providers: [
+          {
+            id: "opencode",
+            models: {
+              "deepseek-v4.1-flash": {
+                name: "DeepSeek V4.1 Flash",
+                variants: { high: {} },
+              },
+            },
+          },
+        ],
+      }),
+    );
+  try {
+    await expect(
+      new OpenCodeClient("http://127.0.0.1:4096", "opencode/deepseek-v4.1-flash").available(),
+    ).rejects.toThrow("catálogo OpenCode Go");
+  } finally {
+    fetchMock.mockRestore();
+  }
+  const goFetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () =>
+      Response.json({
+        providers: [
+          {
+            id: "opencode-go",
+            models: {
+              "deepseek-v4.1-flash": {
+                name: "DeepSeek V4.1 Flash",
+                variants: { high: {} },
+              },
+            },
+          },
+        ],
+      }),
+    );
+  try {
+    await expect(
+      new OpenCodeClient(
+        "http://127.0.0.1:4096",
+        "opencode-go/deepseek-v4.1-flash",
+        undefined,
+        "ultra",
+      ).available(),
+    ).rejects.toThrow("modalidad no está disponible");
+    await expect(
+      new OpenCodeClient(
+        "http://127.0.0.1:4096",
+        "opencode-go/deepseek-v4.1-pro",
+        undefined,
+        "high",
+      ).available(),
+    ).rejects.toThrow("no está disponible");
+  } finally {
+    goFetchMock.mockRestore();
   }
 });
 it("permite conversar sin fabricar una propuesta y conserva bloques de código", () => {
@@ -204,7 +285,7 @@ it("envía la modalidad por separado y bloquea una revisión negativa", async ()
     expect(call).toHaveBeenCalledWith(
       expect.stringContaining("/message"),
       expect.objectContaining({
-        model: { providerID: "opencode", modelID: "deepseek-v4.1-flash" },
+        model: { providerID: "opencode-go", modelID: "deepseek-v4.1-flash" },
         variant: "max",
         tools: expect.objectContaining({ edit: false, task: false }),
       }),

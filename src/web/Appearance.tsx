@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Settings } from "lucide-react";
+import { SettingsIcon } from "./icons";
 import { readLocal, writeLocal } from "./persistence";
 import {
   connectGlassPreferences,
@@ -104,7 +104,7 @@ export function Appearance({ children }: { children?: ReactNode }) {
   return (
     <details className="appearance-menu" ref={menu}>
       <summary aria-label="Configuración" title="Configuración">
-        <Settings size={18} />
+        <SettingsIcon size={16} />
       </summary>
       <div
         className="appearance-settings"

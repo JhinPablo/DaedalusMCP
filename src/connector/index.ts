@@ -3,7 +3,12 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { loadConfig } from "./config";
 import { CodexClient } from "./codex";
-import { OpenCodeClient, modelRef } from "./opencode";
+import {
+  OpenCodeClient,
+  modelRef,
+  type BuilderPermissionRequest,
+  type BuilderPermissionDecision,
+} from "./opencode";
 import { UsageReporter, usageLimit, localConsumption } from "./usage";
 import { planWithFallback, planWithLuna } from "./planning";
 import { loadPlanningSession, isRunJournalFile } from "./planning-session";
@@ -149,32 +154,35 @@ async function probe() {
   luna = false;
   const usagePromise = usageReporter.report();
   const localPromise = localConsumption(config.opencodeStatsCommand);
-  try {
-    const c = new CodexClient(
-      config.codexCommand,
-      config.projects[0].root,
-      async () => ({ decision: "decline" }),
-    );
+  if (config.builderEngine === "opencode" && config.planningFallback !== "luna-high") {
+    // El ejecutor es OpenCode: no se exige sesión de Codex/ChatGPT.
+  } else
     try {
-      await c.initialize();
-      await c.account();
-      if (config.planningFallback === "luna-high") {
-        try {
-          await c.requireLunaHigh();
-          luna = true;
-        } catch (error) {
-          errors.push(error instanceof Error ? error.message : String(error));
+      const c = new CodexClient(
+        config.codexCommand,
+        config.projects[0].root,
+        async () => ({ decision: "decline" }),
+      );
+      try {
+        await c.initialize();
+        await c.account();
+        if (config.planningFallback === "luna-high") {
+          try {
+            await c.requireLunaHigh();
+            luna = true;
+          } catch (error) {
+            errors.push(error instanceof Error ? error.message : String(error));
+          }
         }
+        await c.requireExecutionReady();
+        codex = true;
+      } finally {
+        c.close();
       }
-      await c.requireExecutionReady();
-      codex = true;
-    } finally {
-      c.close();
+    } catch (e) {
+      codex = false;
+      errors.push(e instanceof Error ? e.message : String(e));
     }
-  } catch (e) {
-    codex = false;
-    errors.push(e instanceof Error ? e.message : String(e));
-  }
   try {
     catalog = await skillCatalog(config.skillsRoot);
   } catch (e) {
@@ -230,6 +238,35 @@ const active = new Map<string, AbortController>();
 let permissions: PermissionRequest[] = [];
 let stopping = false;
 let draining = false;
+async function waitForPermission(permissionId: string, runId: string) {
+  while (!stopping && !active.get(runId)?.signal.aborted) {
+    const pending = permissions.find((p) => p.id === permissionId);
+    if (pending?.decision) return pending;
+    await delay(500);
+  }
+  return undefined;
+}
+async function openCodePermission(
+  run: AgentRun,
+  perm: BuilderPermissionRequest,
+): Promise<BuilderPermissionDecision> {
+  const permissionId = crypto.randomUUID();
+  await api("/api/runs/" + run.id + "/permission", {
+    id: permissionId,
+    method: "opencode/" + perm.type,
+    description:
+      perm.title ||
+      perm.type +
+        (perm.pattern
+          ? ": " +
+            (Array.isArray(perm.pattern) ? perm.pattern.join(", ") : perm.pattern)
+          : ""),
+    details: perm,
+  });
+  const pending = await waitForPermission(permissionId, run.id);
+  // Nunca "always": persistiría permisos fuera de la aprobación del panel.
+  return pending?.decision === "accept" ? "once" : "reject";
+}
 async function permission(
   run: AgentRun,
   method: string,
@@ -274,31 +311,28 @@ async function permission(
     ),
     details: params,
   });
-  while (!stopping && !active.get(run.id)?.signal.aborted) {
-    const pending = permissions.find((p) => p.id === permissionId);
-    if (pending?.decision) {
-      if (method === "item/tool/requestUserInput")
-        return {
-          answers: Object.fromEntries(
-            Object.entries(pending.answers ?? {}).map(([id, answers]) => [
-              id,
-              { answers },
-            ]),
-          ),
-        };
-      if (method === "item/permissions/requestApproval") {
-        const requested = params.permissions as { network?: unknown } | undefined;
-        return {
-          permissions:
-            pending.decision === "accept" && requested?.network
-              ? { network: requested.network }
-              : {},
-          scope: "turn",
-        };
-      }
-      return { decision: pending.decision };
+  const pending = await waitForPermission(permissionId, run.id);
+  if (pending?.decision) {
+    if (method === "item/tool/requestUserInput")
+      return {
+        answers: Object.fromEntries(
+          Object.entries(pending.answers ?? {}).map(([id, answers]) => [
+            id,
+            { answers },
+          ]),
+        ),
+      };
+    if (method === "item/permissions/requestApproval") {
+      const requested = params.permissions as { network?: unknown } | undefined;
+      return {
+        permissions:
+          pending.decision === "accept" && requested?.network
+            ? { network: requested.network }
+            : {},
+        scope: "turn",
+      };
     }
-    await delay(500);
+    return { decision: pending.decision };
   }
   if (method === "item/permissions/requestApproval")
     return { permissions: {}, scope: "turn" };
@@ -454,18 +488,6 @@ async function execute(run: AgentRun, relatedRuns: AgentRun[]) {
         };
       } else {
         const events: Array<string> = [];
-        client = new CodexClient(
-          config.codexCommand,
-          worktree,
-          (m, p) => permission(run, m, p),
-          (m) => {
-            if (
-              m.method === "item/agentMessage/delta" &&
-              typeof m.params?.delta === "string"
-            )
-              events.push(m.params.delta);
-          },
-        );
         const stream = setInterval(() => {
           if (events.length) {
             const message = events.splice(0).join("").slice(0, 12000);
@@ -474,16 +496,43 @@ async function execute(run: AgentRun, relatedRuns: AgentRun[]) {
         }, 1200);
         let output: string;
         try {
-          output = await client.execute(
-            run.prompt + "\n\n" + skills,
-            worktree,
-            false,
-            controller.signal,
-            onSession,
-            run.approvedVersion && run.approvedDigest
-              ? { version: run.approvedVersion, digest: run.approvedDigest }
-              : undefined,
-          );
+          if (config.builderEngine === "opencode") {
+            run.model = openCodeLabelOf(selectedModel, selectedVariant);
+            output = await runOpenCode.executeTask(
+              run.prompt + "\n\n" + skills,
+              worktree,
+              controller.signal,
+              onSession,
+              run.approvedVersion && run.approvedDigest
+                ? { version: run.approvedVersion, digest: run.approvedDigest }
+                : undefined,
+              (perm) => openCodePermission(run, perm),
+              (text) => events.push(text),
+            );
+          } else {
+            client = new CodexClient(
+              config.codexCommand,
+              worktree,
+              (m, p) => permission(run, m, p),
+              (m) => {
+                if (
+                  m.method === "item/agentMessage/delta" &&
+                  typeof m.params?.delta === "string"
+                )
+                  events.push(m.params.delta);
+              },
+            );
+            output = await client.execute(
+              run.prompt + "\n\n" + skills,
+              worktree,
+              false,
+              controller.signal,
+              onSession,
+              run.approvedVersion && run.approvedDigest
+                ? { version: run.approvedVersion, digest: run.approvedDigest }
+                : undefined,
+            );
+          }
         } finally {
           clearInterval(stream);
         }

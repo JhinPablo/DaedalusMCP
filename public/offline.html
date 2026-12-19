@@ -30,5 +30,10 @@
       se muestran copias privadas sin conexión.
     </p>
     <button onclick="location.reload()">Reintentar</button>
+    <script>
+      window.addEventListener("online", function () {
+        location.reload();
+      });
+    </script>
   </main>
 </html>

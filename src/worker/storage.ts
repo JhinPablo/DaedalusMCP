@@ -12,6 +12,7 @@ const collections = [
   "connectors",
   "credentials",
   "releases",
+  "visuals",
 ] as const;
 function records(state: Workspace) {
   const result = new Map<string, string>();

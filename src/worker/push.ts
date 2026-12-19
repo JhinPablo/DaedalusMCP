@@ -1,7 +1,7 @@
 import { buildPushPayload, type VapidKeys } from "@block65/webcrypto-web-push";
 import { z } from "zod";
 import { DomainError } from "../shared/engine";
-import type { Notice } from "../web/notifications";
+import type { Notice } from "../shared/notifications";
 
 export function allowedPushEndpoint(value: string) {
   const url = new URL(value);

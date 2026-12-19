@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useRef,
@@ -9,7 +10,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
   ChevronRight,
@@ -26,70 +26,72 @@ import {
   Radio,
   RefreshCw,
   Send,
+  Shapes,
   ShieldCheck,
   Square,
-  Terminal,
   Workflow,
   X,
 } from "lucide-react";
-import type {
-  AgentRun,
-  Proposal,
-  Session,
-  Workspace,
-  PermissionRequest,
-  UsageSnapshot,
-  ModelOption,
-  EngineSelection,
+import {
+  currentVersion,
+  isSessionActive,
+  type ChatImage,
+  sessionActivityAt,
+  type Proposal,
+  type Session,
+  type Workspace,
 } from "../shared/model";
+import type { ChatAction } from "./ChatHistory";
+import { Sidenav } from "./Sidenav";
 import { request, useWorkspace } from "./api";
 import { readLocal, writeLocal, useLocalText } from "./persistence";
 import { Releases } from "./Releases";
 import { BrowserNotifications } from "./BrowserNotifications";
 import { PreviewIdentity } from "./PreviewIdentity";
 import { Appearance } from "./Appearance";
-import { PermissionDetails, permissionDescription } from "./PermissionDetails";
-import { canRetryPreflight } from "../shared/run-state";
 import { Flow, WorkflowGuide } from "./Flow";
+import { Empty } from "./Empty";
+import { RunCard } from "./RunCard";
+import { PermissionCard } from "./PermissionCard";
+import { EngineSelector } from "./EngineSelector";
+import { UsagePanel } from "./UsagePanel";
+import { waitingItems, type WaitingItem } from "../shared/notifications";
+import { connectorIsLive, orphanedRunReason, runConnectorId } from "../shared/run-state";
+import { phaseLabels, relativeTime, stamp } from "./format";
+import { ActivityLogCard } from "./ActivityCard";
+import {
+  CloseIcon,
+  CopyIcon,
+  DoneIcon,
+  SpeakerIcon,
+  WarningIcon,
+} from "./icons";
+import { AgentMark } from "./AgentMark";
+import { Composer } from "./Composer";
+import { summarizeRunsBetween } from "./activityLog";
+import { Button } from "./Button";
+
+export { Empty };
 import skillLock from "../../skills-lock.json";
 
 type Page =
   "workshop" | "execution" | "console" | "skills" | "connections" | "releases";
 const MarkdownMessage = lazy(() => import("./MarkdownMessage"));
-const phases: Record<string, string> = {
-  idea: "Idea inicial",
-  planning: "Explorando",
-  approach: "Enfoque por aprobar",
-  plan: "Prompt por aprobar",
-  executing: "En ejecución",
-  review: "Revisión final",
-  completed: "Revisado",
-  paused: "Necesita atención",
-  cancelled: "Cancelado",
-};
-const runLabels: Record<string, string> = {
-  queued: "En cola",
-  running: "En curso",
-  waiting_permission: "Espera tu permiso",
-  completed: "Completada",
-  failed: "Fallida",
-  cancelled: "Cancelada",
-  uncertain: "Resultado por reconciliar",
-};
-const currentVersion = (s: Session) => s.versions.at(-1);
-const stamp = (date: string) =>
-  new Date(date).toLocaleTimeString("es-CO", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-const stampDate = (date: string) =>
-  new Date(date).toLocaleString("es-CO", {
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+const VisualPanel = lazy(() =>
+  import("./VisualPanel").then((m) => ({ default: m.VisualPanel })),
+);
+const phases = phaseLabels;
+export const sessionsForProject = (sessions: Session[], projectFilter: string) =>
+  !projectFilter ? sessions : sessions.filter((s) => s.projectId === projectFilter);
+export const deriveCurrentSession = (sessions: Session[], sessionId?: string) =>
+  sessions.find((s) => s.id === sessionId && isSessionActive(s)) ??
+  sessions
+    .filter(isSessionActive)
+    .sort(
+      (a, b) =>
+        Date.parse(sessionActivityAt(b)) - Date.parse(sessionActivityAt(a)),
+    )
+    .at(0);
 function Mark() {
   return (
     <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
@@ -100,14 +102,6 @@ function Mark() {
         strokeLinecap="square"
       />
     </svg>
-  );
-}
-function Empty({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <div className="empty-block">
-      <strong>{title}</strong>
-      <div>{children}</div>
-    </div>
   );
 }
 export function App() {
@@ -129,29 +123,41 @@ export function App() {
     ),
     [selected, setSelected] = useState<string>();
   const [modal, setModal] = useState<"create" | "branch" | "edit" | null>(null),
-    [notice, setNotice] = useState(""),
+    [copiedId, setCopiedId] = useState<string>();
+  const [speakingId, setSpeakingId] = useState<string>();
+  const [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false),
     [mobileNav, setMobileNav] = useState(false),
-    [supportPanel, setSupportPanel] = useState<"proposal" | "flow" | "activity" | null>(
-      null,
-    );
-  const visibleSessions =
-    state?.sessions.filter((s) => !projectFilter || s.projectId === projectFilter) ??
-    [];
+    [showWaiting, setShowWaiting] = useState(false),
+    [supportPanel, setSupportPanel] = useState<
+      "proposal" | "flow" | "visual" | "activity" | null
+    >(null);
+  const projectSessions = sessionsForProject(state?.sessions ?? [], projectFilter);
   const session = newChat
       ? undefined
-      : (visibleSessions.find((s) => s.id === sessionId) ?? visibleSessions.at(-1)),
+      : deriveCurrentSession(projectSessions, sessionId),
     version = session && currentVersion(session);
   const [draft, setDraft] = useState(""),
     [reason, setReason] = useState("");
+  const [chatImages, setChatImages] = useState<ChatImage[]>([]);
+  const [viewerImage, setViewerImage] = useState<ChatImage | null>(null);
+  const viewerRef = useRef<HTMLDialogElement | null>(null);
+  useEffect(() => {
+    const dialog = viewerRef.current;
+    if (!dialog) return;
+    if (viewerImage && !dialog.open) dialog.showModal();
+    if (!viewerImage && dialog.open) dialog.close();
+  }, [viewerImage]);
   const chatInput = useRef<HTMLTextAreaElement>(null),
-    chatBody = useRef<HTMLDivElement>(null);
+    chatBody = useRef<HTMLDivElement>(null),
+    menuButton = useRef<HTMLButtonElement>(null);
   const previousVersion = useRef<{ sessionId: string; digest: string } | null>(null);
+  const previousVisual = useRef<string | null>(null);
   const [chatProjectId, setChatProjectId] = useState("");
   const targetProject =
     session?.projectId ||
-    projectFilter ||
     chatProjectId ||
+    projectFilter ||
     state?.projects[0]?.id ||
     "";
   const [message, setMessage] = useLocalText(
@@ -166,6 +172,7 @@ export function App() {
   useEffect(() => {
     setSelected(undefined);
     setReason("");
+    setChatImages([]);
   }, [session?.id]);
   useEffect(() => {
     setDraft(version?.proposal.prompt ?? "");
@@ -179,6 +186,21 @@ export function App() {
     previousVersion.current =
       version && session ? { sessionId: session.id, digest: version.digest } : null;
   }, [version?.digest, session?.id]);
+  useEffect(() => {
+    const latest =
+      session && state
+        ? [...(state.visuals ?? [])]
+            .filter((v) => v.sessionId === session.id)
+            .at(-1)
+        : undefined;
+    const signature = latest
+      ? `${session!.id}:${latest.id}:${latest.revision}`
+      : null;
+    if (signature && previousVisual.current && previousVisual.current !== signature)
+      setSupportPanel("visual");
+    if (signature || previousVisual.current?.startsWith(`${session?.id}:`))
+      previousVisual.current = signature;
+  }, [state?.visuals, session?.id]);
   useEffect(() => {
     if (!supportPanel) return;
     const close = (event: KeyboardEvent) => {
@@ -211,6 +233,17 @@ export function App() {
     setPage(p);
     setMobileNav(false);
   };
+  const waiting = state ? waitingItems(state) : [];
+  const openWaiting = (item: WaitingItem) => {
+    if (item.sessionId && state?.sessions.some((s) => s.id === item.sessionId)) {
+      setSessionId(item.sessionId);
+      setNewChat(false);
+    }
+    setPage(item.target.view);
+    setSupportPanel(item.target.supportPanel ?? null);
+    setShowWaiting(false);
+    setMobileNav(false);
+  };
   const runs = state?.runs.filter((r) => r.sessionId === session?.id) ?? [];
   const sessionReleases =
     state?.releases.filter((r) => r.sessionId === session?.id) ?? [];
@@ -218,13 +251,69 @@ export function App() {
     (c) => c.id === state.projects.find((p) => p.id === targetProject)?.connectorId,
   );
   const plannerLabel = planningConnector?.planningModel ?? "Planificador de Daedalus";
+  // Catálogo del picker: primer conector con models (mismo criterio que el servidor).
+  const catalogConnector = state?.connectors.find((c) => c.models?.length);
+  const catalogSelection =
+    state?.engines?.opencode ??
+    (catalogConnector?.model
+      ? {
+          model: catalogConnector.model,
+          variant: catalogConnector.modelVariant,
+          updatedAt: catalogConnector.lastSeen,
+        }
+      : undefined);
+  const activeRuns = runs.filter((r) =>
+    ["queued", "running", "waiting_permission", "uncertain"].includes(r.status),
+  );
+  const orphanRun = state
+    ? activeRuns.find((r) => orphanedRunReason(state, r))
+    : undefined;
+  const orphanReason =
+    state && orphanRun ? orphanedRunReason(state, orphanRun) : undefined;
+  const blockingRuns = state
+    ? activeRuns.filter((r) => !orphanedRunReason(state, r))
+    : [];
+  const hasActive = activeRuns.length > 0;
+  const hasBlocking = blockingRuns.length > 0;
+  const orphanBanner = !!orphanRun && !hasBlocking && (
+    !session ||
+    session.phase === "paused" ||
+    session.phase === "planning" ||
+    orphanRun.status !== "uncertain"
+  );
+  const progressRun =
+    blockingRuns.find((r) => r.status === "waiting_permission") ??
+    blockingRuns.find((r) => ["queued", "running"].includes(r.status)) ??
+    blockingRuns.find((r) => r.status === "uncertain");
+  const progressConnectorOnline =
+    state && progressRun
+      ? connectorIsLive(state, runConnectorId(state, progressRun))
+      : true;
+  const progressLabel = progressRun
+    ? progressRun.status === "uncertain"
+      ? "Esperando tu revisión"
+      : !progressConnectorOnline
+        ? "Sin conexión con tu equipo · esperando conector"
+        : progressRun.status === "waiting_permission"
+          ? "Esperando tu permiso"
+          : progressRun.kind === "planning"
+            ? "Planeando"
+            : progressRun.kind === "review"
+              ? "Revisando"
+              : "Ejecutando"
+    : "Ejecutando";
+  const progressStart = progressRun?.startedAt ?? progressRun?.createdAt;
+  const progressElapsed =
+    progressRun &&
+    progressRun.status !== "uncertain" &&
+    progressConnectorOnline &&
+    progressStart
+      ? Math.max(0, Math.round((Date.now() - Date.parse(progressStart)) / 1000))
+      : null;
   const selectedNode = session?.nodes.find((n) => n.id === selected);
   const pending = state?.permissions.filter((p) => !p.decision) ?? [];
   const anyOnline = state?.connectors.some(
     (c) => Date.now() - Date.parse(c.lastSeen) < 45000,
-  );
-  const hasActive = runs.some((r) =>
-    ["queued", "running", "waiting_permission", "uncertain"].includes(r.status),
   );
   const executionApproved = session?.approvals.some(
     (a) =>
@@ -236,7 +325,7 @@ export function App() {
   const canResume =
     session?.phase === "paused" &&
     executionApproved &&
-    !hasActive &&
+    !hasBlocking &&
     !session.tasks.some((t) => t.status === "failed");
   function resumePlan() {
     if (!session || !canResume) return;
@@ -244,17 +333,99 @@ export function App() {
   }
   async function send(e: FormEvent) {
     e.preventDefault();
-    if (!message.trim() || busy || hasActive || !targetProject) return;
+    if ((!message.trim() && chatImages.length === 0) || busy || !targetProject) return;
     const reply = (await act("/chat", {
-      sessionId: session?.id,
+      sessionId: newChat ? undefined : session?.id,
       projectId: targetProject,
       message: message.trim(),
-    })) as { sessionId: string };
+      newSession: newChat || undefined,
+      ...(chatImages.length ? { images: chatImages } : {}),
+    })) as { sessionId: string; queued?: boolean };
     setSessionId(reply.sessionId);
-    setProjectFilter(targetProject);
     setNewChat(false);
     setMessage("");
-    setSupportPanel(null);
+    setChatImages([]);
+    if (reply.queued)
+      setNotice(
+        "Mensaje añadido a este chat. Se aplicará en el siguiente ciclo, cuando termine el trabajo en curso.",
+      );
+    else setSupportPanel(null);
+  }
+  function focusChatSearch() {
+    setMobileNav(true);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        const el = document.getElementById("chat-history");
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+        document.getElementById("chat-search")?.focus({ preventScroll: true });
+      }),
+    );
+  }
+  useEffect(() => {
+    const cmdK = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        focusChatSearch();
+      }
+    };
+    window.addEventListener("keydown", cmdK);
+    return () => window.removeEventListener("keydown", cmdK);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Drawer móvil: Esc cierra la sidenav y devuelve el foco al botón Menú.
+  useEffect(() => {
+    if (!mobileNav) return;
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileNav(false);
+        menuButton.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [mobileNav]);
+  // Detener la lectura al cambiar de sesión y al desmontar.
+  useEffect(() => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window)
+      window.speechSynthesis.cancel();
+    setSpeakingId(undefined);
+    setCopiedId(undefined);
+  }, [session?.id]);
+  useEffect(
+    () => () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window)
+        window.speechSynthesis.cancel();
+    },
+    [],
+  );
+  async function copyMessage(m: { id: string; content: string }) {
+    try {
+      await navigator.clipboard.writeText(m.content);
+      setCopiedId(m.id);
+      setTimeout(
+        () => setCopiedId((c) => (c === m.id ? undefined : c)),
+        1500,
+      );
+    } catch {
+      setNotice("No se pudo copiar el mensaje.");
+    }
+  }
+  function toggleSpeak(m: { id: string; content: string }) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (speakingId === m.id) {
+      window.speechSynthesis.cancel();
+      setSpeakingId(undefined);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const done = () =>
+      setSpeakingId((c) => (c === m.id ? undefined : c));
+    const u = new SpeechSynthesisUtterance(m.content);
+    u.lang = "es-ES";
+    u.onend = done;
+    u.onerror = done;
+    setSpeakingId(m.id);
+    window.speechSynthesis.speak(u);
   }
   function startChat() {
     setSessionId("__new__");
@@ -266,6 +437,21 @@ export function App() {
     setMobileNav(false);
     requestAnimationFrame(() => chatInput.current?.focus());
   }
+  const chatAction = (action: ChatAction, target: Session, title?: string) => {
+    safe(async () => {
+      if (action === "rename") {
+        if (!title) return;
+        await act("/sessions/" + target.id + "/rename", { title });
+        return;
+      }
+      await act("/sessions/" + target.id + "/" + action, {});
+      if (
+        (action === "archive" || action === "trash") &&
+        session?.id === target.id
+      )
+        setSessionId(undefined);
+    });
+  };
   async function decide(decision: "approved" | "rejected" | "changes") {
     if (!session || !version) return;
     const milestone = session.approvals.some(
@@ -289,135 +475,62 @@ export function App() {
       setSupportPanel("activity");
   }
   return (
-    <div className={"app-shell " + (page === "workshop" ? "chat-app" : "")}>
-      <aside className={"sidebar " + (mobileNav ? "nav-open" : "")}>
-        <a
-          className="brand"
-          href="#"
-          onClick={(e) => {
-            e.preventDefault();
-            nav("workshop");
-          }}
-        >
-          <Mark />
-          <span>
-            Daedalus<small>Taller de ideas</small>
-          </span>
-        </a>
-        <div className="workspace-label">
-          <span className="avatar">Tú</span>
-          <span>
-            Espacio personal<small>Arquitectura & ejecución</small>
-          </span>
-        </div>
-        <label className="project-switch">
-          Proyecto
-          <select
-            aria-label="Filtrar por proyecto"
-            value={projectFilter}
-            onChange={(e) => {
-              setProjectFilter(e.target.value);
-              setSessionId(undefined);
-              setSelected(undefined);
-            }}
-          >
-            <option value="">Todos los proyectos</option>
-            {state?.projects.map((p) => (
-              <option value={p.id} key={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="nav-group">Tu taller</div>
-        <nav aria-label="Navegación principal">
-          {(
-            [
-              ["workshop", MessageSquare, "Chats"],
-              ["releases", ArrowDownToLine, "Publicaciones"],
-              ["execution", Workflow, "Ejecución"],
-              ["console", Terminal, "Consola"],
-              ["skills", Layers, "Biblioteca de skills"],
-              ["connections", Link2, "Conexiones"],
-            ] as const
-          ).map(([key, Icon, label]) => (
-            <div className="nav-entry" key={key}>
-              <button
-                className={"nav-link " + (page === key ? "active" : "")}
-                onClick={() => nav(key)}
-              >
-                <Icon size={17} />
-                {label}
-                {key === "execution" && pending.length > 0 && (
-                  <span className="nav-count">{pending.length}</span>
-                )}
-              </button>
-              {key === "workshop" && (
-                <button className="nav-link nav-suboption" onClick={startChat}>
-                  <Plus size={15} />
-                  Nuevo chat
-                </button>
-              )}
-            </div>
-          ))}
-        </nav>
-        <div className="session-heading">
-          <span>Sesiones</span>
-          <button
-            className="icon-button"
-            aria-label="Nueva idea"
-            onClick={() => setModal("create")}
-          >
-            <Plus size={16} />
-          </button>
-        </div>
-        <div className="session-list">
-          {visibleSessions.length ? (
-            visibleSessions
-              .slice()
-              .reverse()
-              .map((s) => (
-                <button
-                  key={s.id}
-                  className={"session-link " + (session?.id === s.id ? "active" : "")}
-                  onClick={() => {
-                    setSessionId(s.id);
-                    setNewChat(false);
-                    nav("workshop");
-                  }}
-                >
-                  <MessageSquare size={14} />
-                  <span>{s.title}</span>
-                </button>
-              ))
-          ) : (
-            <p className="subtle">Tu próxima idea empieza aquí.</p>
-          )}
-        </div>
-        <div className="sidebar-bottom">
-          <button className="connection-summary" onClick={() => nav("connections")}>
-            <span className={"status-dot " + (anyOnline ? "online" : "")} />
-            <span>
-              {anyOnline ? "Equipo conectado" : "Conector sin conexión"}
-              <small>
-                {anyOnline ? "Listo para trabajar" : "Configura tu estación local"}
-              </small>
-            </span>
-            <ChevronRight size={15} />
-          </button>
-          <div className="footnote">
-            Daedalus <span>v0.1</span>
-          </div>
-        </div>
-      </aside>
+    <div
+      className={
+        "app-shell " +
+        (page === "workshop" ? "chat-app " : "") +
+        (mobileNav ? "nav-open" : "")
+      }
+    >
+      <Sidenav
+        page={page}
+        supportPanel={supportPanel}
+        showWaiting={showWaiting}
+        waitingCount={waiting.length}
+        pendingCount={pending.length}
+        projects={state?.projects ?? []}
+        projectFilter={projectFilter}
+        onProjectFilterChange={(id) => {
+          setProjectFilter(id);
+          setChatProjectId("");
+          setSessionId(undefined);
+          setSelected(undefined);
+        }}
+        onNav={nav}
+        onOpenSupport={(panel) => {
+          nav("workshop");
+          setSupportPanel(panel);
+        }}
+        onToggleWaiting={() => setShowWaiting(!showWaiting)}
+        anyOnline={anyOnline}
+        sessions={projectSessions}
+        currentId={session?.id}
+        projectNames={Object.fromEntries(
+          (state?.projects ?? []).map((p) => [p.id, p.name]),
+        )}
+        onOpenChat={(s) => {
+          setSessionId(s.id);
+          setNewChat(false);
+          setMobileNav(false);
+          nav("workshop");
+        }}
+        onNewChat={startChat}
+        onChatAction={chatAction}
+        onShowAllProjects={
+          projectFilter ? () => setProjectFilter("") : undefined
+        }
+      />
       <div className="main-shell">
         <header className="topbar">
           <button
+            ref={menuButton}
             className="icon-button mobile-menu"
             aria-label="Abrir navegación"
+            aria-expanded={mobileNav}
             onClick={() => setMobileNav(!mobileNav)}
           >
             <Menu size={20} />
+            <span>Menú</span>
           </button>
           <div className="breadcrumb">
             <span>Mi taller</span>
@@ -469,6 +582,29 @@ export function App() {
             </button>
           </div>
         </header>
+        {showWaiting && (
+          <section className="waiting-tray" aria-label={`Te esperan: ${waiting.length} en espera`}>
+            <h2>Te esperan</h2>
+            {waiting.length ? (
+              <ul>
+                {waiting.map((item, i) => {
+                  const s = item.sessionId ? state?.sessions.find((x) => x.id === item.sessionId) : undefined;
+                  const proj = s ? state?.projects.find((p) => p.id === s.projectId) : undefined;
+                  return (
+                    <li key={`${item.kind}:${item.sessionId ?? ""}:${item.runId ?? item.releaseId ?? ""}:${i}`}>
+                      <button type="button" onClick={() => openWaiting(item)}>
+                        <strong>{item.title}</strong>
+                        <span>{relativeTime(item.at)}{s ? ` · ${s.title}` : ""}{proj ? ` · ${proj.name}` : ""}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p>Nada en espera</p>
+            )}
+          </section>
+        )}
         <main className={"sheet " + (page === "workshop" ? "chat-sheet" : "")}>
           <PreviewIdentity deployedBuildId={deployedBuildId} />
           {updateAvailable && (
@@ -494,6 +630,11 @@ export function App() {
               <Mark />
               <h1>Abriendo el taller</h1>
               <p>{error || "Conectando con Daedalus…"}</p>
+              <div className="skeletons" aria-hidden="true">
+                <div className="skeleton-bubble right" />
+                <div className="skeleton-bubble left" />
+                <div className="skeleton-work" />
+              </div>
               <button onClick={() => void refresh()}>Reintentar</button>
             </div>
           ) : (
@@ -579,6 +720,17 @@ export function App() {
                       </button>
                       <button
                         className="context-toggle"
+                        aria-label="Ver visual"
+                        aria-expanded={supportPanel === "visual"}
+                        onClick={() =>
+                          setSupportPanel((s) => (s === "visual" ? null : "visual"))
+                        }
+                      >
+                        <Shapes size={15} />
+                        <span>Visual</span>
+                      </button>
+                      <button
+                        className="context-toggle"
                         aria-label="Ver agentes"
                         aria-expanded={supportPanel === "activity"}
                         onClick={() =>
@@ -604,7 +756,7 @@ export function App() {
                             <button
                               className="text-button"
                               onClick={() => setModal("edit")}
-                              disabled={hasActive}
+                              disabled={hasBlocking}
                             >
                               <FileText size={14} />
                               Editar plan
@@ -636,23 +788,132 @@ export function App() {
                       >
                         <div className="conversation-content">
                           <>
-                            {session?.messages.map((m) => (
-                              <article className={"message " + m.role} key={m.id}>
-                                <div>
-                                  {m.role === "user"
-                                    ? "Tú"
-                                    : (m.model ?? "Daedalus · planificación")}
-                                  <time>{stamp(m.createdAt)}</time>
-                                </div>
-                                <div className="message-content">
-                                  <Suspense
-                                    fallback={<p className="preserve">{m.content}</p>}
-                                  >
-                                    <MarkdownMessage content={m.content} />
-                                  </Suspense>
-                                </div>
-                              </article>
-                            ))}
+                            {session?.messages.map((m, idx) => {
+                              const summary =
+                                m.role === "assistant"
+                                  ? summarizeRunsBetween(
+                                      runs,
+                                      idx > 0
+                                        ? (session.messages[idx - 1]?.createdAt ?? null)
+                                        : null,
+                                      m.createdAt,
+                                    )
+                                  : null;
+                              const agentName = m.model ?? "Asistente";
+                              return (
+                                <Fragment key={m.id}>
+                                  {summary && summary.count > 0 && (
+                                    <div className="tool-line">
+                                      {summary.failed ? (
+                                        <span className="tool-line-failed">
+                                          <WarningIcon size={14} />
+                                        </span>
+                                      ) : (
+                                        <span className="tool-line-done">
+                                          <DoneIcon size={14} />
+                                        </span>
+                                      )}
+                                      Ejecutó {summary.count} paso
+                                      {summary.count !== 1 ? "s" : ""}
+                                      {summary.durationSeconds != null &&
+                                        ` · ${summary.durationSeconds}s`}
+                                    </div>
+                                  )}
+                                  <article className={"message " + m.role}>
+                                    {m.role === "assistant" ? (
+                                      <div className="msg-head">
+                                        <AgentMark
+                                          id={m.model ?? `assistant:${session?.id ?? "new"}`}
+                                          label={agentName}
+                                          size={16}
+                                        />
+                                        <span>{agentName}</span>
+                                        <time className="mono-time">
+                                          {stamp(m.createdAt)}
+                                        </time>
+                                        {m.queued && (
+                                          <span className="queued-chip">
+                                            En cola para el siguiente ciclo
+                                          </span>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <div>
+                                        Tú
+                                        <time>{stamp(m.createdAt)}</time>
+                                        {m.queued && (
+                                          <span className="queued-chip">
+                                            En cola para el siguiente ciclo
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                    {m.images && m.images.length > 0 && (
+                                      <div className="message-images">
+                                        {m.images.map((img) => (
+                                          <button
+                                            key={img.id}
+                                            type="button"
+                                            className="message-image-button"
+                                            aria-label={`Ver imagen ${img.name}`}
+                                            onClick={() => setViewerImage(img)}
+                                          >
+                                            <img src={img.dataUrl} alt={img.name} />
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div className="message-content">
+                                      <Suspense
+                                        fallback={<p className="preserve">{m.content}</p>}
+                                      >
+                                        <MarkdownMessage content={m.content} />
+                                      </Suspense>
+                                    </div>
+                                    {m.role === "assistant" && (
+                                      <div className="message-actions">
+                                        <button
+                                          type="button"
+                                          aria-label={`Copiar mensaje de ${agentName}`}
+                                          onClick={() => void copyMessage(m)}
+                                        >
+                                          {copiedId === m.id ? (
+                                            <DoneIcon size={12} />
+                                          ) : (
+                                            <CopyIcon size={12} />
+                                          )}
+                                          {copiedId === m.id ? "Copiado" : "Copiar"}
+                                        </button>
+                                        {typeof window !== "undefined" &&
+                                          "speechSynthesis" in window && (
+                                            <button
+                                              type="button"
+                                              aria-pressed={speakingId === m.id}
+                                              aria-label={
+                                                speakingId === m.id
+                                                  ? "Detener lectura"
+                                                  : "Leer en voz alta"
+                                              }
+                                              onClick={() => toggleSpeak(m)}
+                                            >
+                                              <SpeakerIcon size={12} />
+                                              {speakingId === m.id ? (
+                                                <span className="speak-eq" aria-hidden="true">
+                                                  <i />
+                                                  <i />
+                                                  <i />
+                                                </span>
+                                              ) : (
+                                                "Leer en voz alta"
+                                              )}
+                                            </button>
+                                          )}
+                                      </div>
+                                    )}
+                                  </article>
+                                </Fragment>
+                              );
+                            })}
                             {pending
                               .filter((p) => runs.some((r) => r.id === p.runId))
                               .map((p) => (
@@ -728,32 +989,110 @@ export function App() {
                                 <h2>Habla con Daedalus</h2>
                                 <p>
                                   Cuéntame qué quieres crear, mejorar o resolver.
-                                  Exploraremos la idea antes de preparar el prompt para
-                                  Codex.
+                                  Exploraremos la idea antes de preparar el prompt.
                                 </p>
                                 <div className="chat-agents">
                                   <span>{plannerLabel} · ideas y planeación</span>
-                                  <span>Codex · código y revisión</span>
+                                  <span>OpenCode · código y revisión</span>
+                                </div>
+                                <div className="idea-chips">
+                                  {[
+                                    "Planea una tarea para…",
+                                    "Crea un mapa mental de…",
+                                    "Revisa qué está en espera",
+                                  ].map((idea) => (
+                                    <button
+                                      key={idea}
+                                      type="button"
+                                      onClick={() => {
+                                        setMessage(idea);
+                                        requestAnimationFrame(() =>
+                                          chatInput.current?.focus(),
+                                        );
+                                      }}
+                                    >
+                                      {idea}
+                                    </button>
+                                  ))}
                                 </div>
                               </article>
                             )}
-                            {hasActive && (
-                              <div className="chat-progress" role="status">
-                                <span className="status-dot online" />
-                                {runs.some(
-                                  (r) =>
-                                    r.kind === "planning" &&
-                                    ["queued", "running"].includes(r.status),
-                                )
-                                  ? "El planificador está atendiendo tu petición."
-                                  : "Hay trabajo de agentes en esta conversación."}
-                                <button
-                                  className="text-button"
-                                  onClick={() => setSupportPanel("activity")}
+                            {session && state && (
+                              <ActivityLogCard
+                                key={session.id}
+                                state={state}
+                                session={session}
+                                onReview={(entry) => {
+                                  setSessionId(session.id);
+                                  setNewChat(false);
+                                  setPage("workshop");
+                                  setSupportPanel(
+                                    entry.target === "proposal"
+                                      ? "proposal"
+                                      : "activity",
+                                  );
+                                }}
+                              />
+                            )}
+                            {hasActive && (hasBlocking || orphanBanner) && (
+                              orphanBanner ? (
+                                <div
+                                  className="chat-progress chat-progress-orphan"
+                                  role="status"
                                 >
-                                  Ver actividad
-                                </button>
-                              </div>
+                                  <span className="progress-text">
+                                    <WarningIcon size={16} />
+                                    Sin conexión con tu equipo · ejecución huérfana
+                                  </span>
+                                  <button
+                                    className="text-button"
+                                    onClick={() => setSupportPanel("activity")}
+                                  >
+                                    Revisar
+                                  </button>
+                                  {session && (
+                                    <button
+                                      className="text-button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        safe(() =>
+                                          act(
+                                            "/sessions/" + session.id + "/recover",
+                                            {},
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      Cancelar y continuar
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="chat-progress" role="status">
+                                  <span className="progress-text">
+                                    <AgentMark
+                                      id={
+                                        progressRun
+                                          ? `${progressRun.kind}:${session?.id ?? "new"}`
+                                          : `assistant:${session?.id ?? "new"}`
+                                      }
+                                      label={progressLabel}
+                                      working={progressRun?.status !== "uncertain" && progressConnectorOnline}
+                                      size={16}
+                                    />
+                                    {progressLabel}
+                                    {progressElapsed != null &&
+                                      !Number.isNaN(progressElapsed) &&
+                                      ` · ${progressElapsed}s`}
+                                  </span>
+                                  <button
+                                    className="text-button"
+                                    onClick={() => setSupportPanel("activity")}
+                                  >
+                                    Ver actividad
+                                  </button>
+                                </div>
+                              )
                             )}
                             {runs.filter((r) => r.kind === "planning").at(-1)
                               ?.status === "failed" && (
@@ -816,74 +1155,81 @@ export function App() {
                           </>
                         </div>
                       </div>
-                      <form className="composer" onSubmit={(e) => safe(() => send(e))}>
-                        {!session && (
-                          <label className="chat-project">
-                            Proyecto
-                            <select
-                              aria-label="Proyecto de la conversación"
-                              value={targetProject}
-                              onChange={(e) => {
-                                setChatProjectId(e.target.value);
-                                setProjectFilter(e.target.value);
-                                setNewChat(true);
-                              }}
+                      <Composer
+                        message={message}
+                        onChange={setMessage}
+                        onSubmit={(e) => safe(() => send(e))}
+                        busy={busy}
+                        hasActive={hasBlocking}
+                        orphanReason={orphanBanner ? orphanReason : undefined}
+                        onReviewActive={() => setSupportPanel("activity")}
+                        canSubmitProject={!!targetProject}
+                        inputRef={chatInput}
+                        projects={state.projects}
+                        targetProject={targetProject}
+                        onSelectProject={(id) => {
+                          setChatProjectId(id);
+                          setNewChat(true);
+                        }}
+                        showTray={!session || session.messages.length === 0}
+                        connectLabel={
+                          planningConnector?.usage?.connected ??
+                          catalogConnector?.usage?.connected
+                            ? "OpenCode Go conectado"
+                            : planningConnector?.usage || catalogConnector?.usage
+                              ? "OpenCode Go sin conexión"
+                              : undefined
+                        }
+                        onOpenConnections={() => nav("connections")}
+                        models={catalogConnector?.models}
+                        selection={catalogSelection}
+                        act={act}
+                        onNewChat={startChat}
+                        onGoWaiting={() => {
+                          setPage("workshop");
+                          setShowWaiting(true);
+                        }}
+                        onOpenVisual={() => {
+                          nav("workshop");
+                          setSupportPanel("visual");
+                        }}
+                        images={chatImages}
+                        onImagesChange={setChatImages}
+                        onFocusProjectSelector={() => {
+                          setMobileNav(true);
+                          requestAnimationFrame(() =>
+                            requestAnimationFrame(() => {
+                              const toggle = document.querySelector<HTMLButtonElement>(
+                                '[aria-controls="sidenav-projects-list"]',
+                              );
+                              toggle?.scrollIntoView({ block: "nearest" });
+                              toggle?.focus();
+                            }),
+                          );
+                        }}
+                      />
+                      <dialog
+                        ref={viewerRef}
+                        className="image-viewer"
+                        aria-label={
+                          viewerImage ? `Imagen: ${viewerImage.name}` : "Imagen adjunta"
+                        }
+                        onClose={() => setViewerImage(null)}
+                      >
+                        {viewerImage && (
+                          <>
+                            <img src={viewerImage.dataUrl} alt={viewerImage.name} />
+                            <p className="image-viewer-name">{viewerImage.name}</p>
+                            <button
+                              type="button"
+                              className="text-button"
+                              onClick={() => setViewerImage(null)}
                             >
-                              <option value="" disabled>
-                                Conecta un proyecto para comenzar
-                              </option>
-                              {state.projects.map((p) => (
-                                <option value={p.id} key={p.id}>
-                                  {p.name}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                              Cerrar
+                            </button>
+                          </>
                         )}
-                        <label className="field-label" htmlFor="planner-message">
-                          Tu petición
-                        </label>
-                        <textarea
-                          id="planner-message"
-                          ref={chatInput}
-                          value={message}
-                          onChange={(e) => setMessage(e.target.value)}
-                          placeholder="Escribe aquí qué necesitas…"
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === "Enter" &&
-                              (e.ctrlKey || e.metaKey) &&
-                              !e.nativeEvent.isComposing
-                            ) {
-                              e.preventDefault();
-                              e.currentTarget.form?.requestSubmit();
-                            }
-                          }}
-                        />
-                        <div>
-                          <span>{plannerLabel}</span>
-                          <button
-                            className="primary icon-button"
-                            type="submit"
-                            aria-label="Enviar petición"
-                            disabled={
-                              busy || hasActive || !message.trim() || !targetProject
-                            }
-                          >
-                            <Send size={15} />
-                          </button>
-                        </div>
-                        {!targetProject && (
-                          <button
-                            type="button"
-                            className="text-button"
-                            onClick={() => nav("connections")}
-                          >
-                            Conectar mi equipo
-                            <ArrowRight size={13} />
-                          </button>
-                        )}
-                      </form>
+                      </dialog>
                     </section>
                     {supportPanel && (
                       <aside
@@ -905,6 +1251,12 @@ export function App() {
                               Flujo
                             </button>
                             <button
+                              aria-pressed={supportPanel === "visual"}
+                              onClick={() => setSupportPanel("visual")}
+                            >
+                              Visual
+                            </button>
+                            <button
                               aria-pressed={supportPanel === "activity"}
                               onClick={() => setSupportPanel("activity")}
                             >
@@ -914,12 +1266,13 @@ export function App() {
                           <button
                             className="icon-button"
                             aria-label="Cerrar contexto"
+                            title="Cerrar panel"
                             onClick={() => {
                               setSupportPanel(null);
                               chatInput.current?.focus();
                             }}
                           >
-                            <X size={16} />
+                            <CloseIcon size={16} />
                           </button>
                         </div>
                         {supportPanel === "flow" ? (
@@ -944,6 +1297,32 @@ export function App() {
                               Ideas, alternativas y decisiones
                             </div>
                           </section>
+                        ) : supportPanel === "visual" ? (
+                          <section
+                            className="canvas-region"
+                            aria-label="Visual de la sesión"
+                          >
+                            <Suspense fallback={null}>
+                              <VisualPanel
+                                visuals={
+                                  session
+                                    ? (state.visuals ?? []).filter(
+                                        (v) => v.sessionId === session.id,
+                                      )
+                                    : []
+                                }
+                                state={state}
+                                session={session}
+                                onSelectSession={(id) => {
+                                  if (!state.sessions.some((s) => s.id === id)) return;
+                                  setSessionId(id);
+                                  setNewChat(false);
+                                  setPage("workshop");
+                                  setSupportPanel("activity");
+                                }}
+                              />
+                            </Suspense>
+                          </section>
                         ) : supportPanel === "activity" ? (
                           <div className="context-activity">
                             <h2>Actividad de los agentes</h2>
@@ -963,19 +1342,25 @@ export function App() {
                                 después de tu aprobación.
                               </Empty>
                             ) : (
-                              runs
-                                .slice()
-                                .reverse()
-                                .map((run) => (
-                                  <RunCard
-                                    key={run.id}
-                                    run={run}
-                                    state={state}
-                                    act={act}
-                                  />
-                                ))
+                              <>
+                                {(session?.tasks ?? []).map((task) => {
+                                  const taskRuns = runs.filter((r) => r.taskId === task.id);
+                                  if (!taskRuns.length) return null;
+                                  return (
+                                    <section className="task-lane" key={task.id} aria-label={`Carril ${task.title}`}>
+                                      <h3>{task.title} <span>{task.status}</span></h3>
+                                      {taskRuns.slice().reverse().map((run) => (
+                                        <RunCard key={run.id} run={run} state={state} act={act} />
+                                      ))}
+                                    </section>
+                                  );
+                                })}
+                                {runs.filter((r) => !r.taskId || !(session?.tasks ?? []).some((t) => t.id === r.taskId)).slice().reverse().map((run) => (
+                                  <RunCard key={run.id} run={run} state={state} act={act} />
+                                ))}
+                              </>
                             )}
-                            {session && hasActive && (
+                            {session && activeRuns.length > 0 && (
                               <button
                                 onClick={() =>
                                   safe(() =>
@@ -1061,11 +1446,11 @@ export function App() {
                                     className="prompt-editor"
                                     value={draft}
                                     onChange={(e) => setDraft(e.target.value)}
-                                    readOnly={hasActive}
+                                    readOnly={hasBlocking}
                                   />
                                   {draft !== version.proposal.prompt && (
                                     <button
-                                      disabled={busy || hasActive || !draft.trim()}
+                                      disabled={busy || hasBlocking || !draft.trim()}
                                       onClick={() =>
                                         safe(() =>
                                           act(
@@ -1195,7 +1580,7 @@ export function App() {
                               version &&
                               !selectedNode &&
                               supportPanel === "proposal" &&
-                              !hasActive &&
+                              !hasBlocking &&
                               !session.approvals.some(
                                 (a) =>
                                   a.milestone === "execution" &&
@@ -1277,7 +1662,7 @@ export function App() {
                         {session.tasks.filter((t) => t.status === "completed").length} /{" "}
                         {session.tasks.length} tareas completadas
                       </span>
-                      {hasActive && (
+                      {activeRuns.length > 0 && (
                         <button
                           onClick={() =>
                             safe(() => act("/sessions/" + session.id + "/cancel", {}))
@@ -1446,7 +1831,6 @@ export function App() {
                   idea,
                 })) as Session;
                 setSessionId(s.id);
-                setProjectFilter(projectId);
                 setNewChat(false);
                 setSupportPanel(null);
                 setPage("workshop");
@@ -1476,136 +1860,6 @@ export function App() {
         </Modal>
       )}
     </div>
-  );
-}
-function RunCard({
-  run,
-  state,
-  act,
-}: {
-  run: AgentRun;
-  state: Workspace;
-  act: (path: string, body?: unknown) => Promise<unknown>;
-}) {
-  const [evidence, setEvidence] = useState(""),
-    [outcome, setOutcome] = useState<"completed" | "failed">("failed");
-  return (
-    <article className="run-card">
-      <div className="run-heading">
-        <span className={"run-icon " + run.status}>
-          <Code2 size={19} />
-        </span>
-        <div>
-          <h2>
-            {run.kind === "planning"
-              ? "Exploración y planeación"
-              : run.kind === "review"
-                ? "Revisión independiente"
-                : (state.sessions
-                    .find((s) => s.id === run.sessionId)
-                    ?.tasks.find((t) => t.id === run.taskId)?.title ??
-                  "Tarea de implementación")}
-          </h2>
-          <span>
-            {run.model ??
-              (run.kind === "planning"
-                ? "Planificador de Daedalus"
-                : "Codex · ChatGPT")}{" "}
-            · <code>{run.id.slice(0, 8)}</code>
-          </span>
-        </div>
-        <span className={"phase phase-" + run.status}>{runLabels[run.status]}</span>
-      </div>
-      {run.error && <p className="run-error">{run.error}</p>}
-      {canRetryPreflight(run) && (
-        <div className="retry-preflight">
-          <p>La tarea falló durante la preparación; Codex no llegó a iniciarla.</p>
-          <button
-            onClick={() => void act("/runs/" + run.id + "/retry", {}).catch(() => {})}
-          >
-            <RefreshCw size={14} /> Reintentar preparación
-          </button>
-        </div>
-      )}
-      {run.status === "uncertain" && (
-        <div>
-          <p>
-            Inspecciona la sesión local y el worktree. Daedalus conserva el estado y no
-            repetirá esta ejecución.
-          </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void act("/runs/" + run.id + "/reconcile", { outcome, evidence }).catch(
-                () => {},
-              );
-            }}
-          >
-            <label>
-              Evidencia de la inspección
-              <textarea
-                value={evidence}
-                onChange={(e) => setEvidence(e.target.value)}
-                required
-                minLength={10}
-                placeholder="Qué comprobaste en la sesión y los archivos locales"
-              />
-            </label>
-            <label>
-              Resultado comprobado
-              <select
-                value={outcome}
-                onChange={(e) => setOutcome(e.target.value as "completed" | "failed")}
-              >
-                <option value="failed">
-                  Descartar esta ejecución; volver a planear
-                </option>
-                {run.kind !== "planning" && (
-                  <option value="completed">
-                    La tarea terminó; conservar el resultado
-                  </option>
-                )}
-              </select>
-            </label>
-            <button disabled={evidence.trim().length < 10}>
-              Registrar reconciliación
-            </button>
-          </form>
-        </div>
-      )}
-      {run.branch && (
-        <div className="run-branch">
-          <GitBranch size={14} />
-          <code>{run.branch}</code>
-        </div>
-      )}
-      {run.worktree && (
-        <details>
-          <summary>Carpeta de trabajo</summary>
-          <code className="break">{run.worktree}</code>
-        </details>
-      )}
-      {run.output && (
-        <details open={run.kind === "review"}>
-          <summary>Resultado y pruebas</summary>
-          <pre>{run.output}</pre>
-        </details>
-      )}
-      {run.changes && (
-        <details>
-          <summary>Archivos y cambios</summary>
-          <pre>{run.changes}</pre>
-        </details>
-      )}
-      {state.artifacts
-        .filter((a) => a.runId === run.id)
-        .map((a) => (
-          <a className="artifact-link" key={a.id} href={"/api/artifacts/" + a.id}>
-            <ArrowDownToLine size={14} />
-            {a.name}
-          </a>
-        ))}
-    </article>
   );
 }
 function Modal({
@@ -1668,95 +1922,6 @@ function Modal({
         {children}
       </section>
     </div>
-  );
-}
-function PermissionCard({
-  permission,
-  busy,
-  act,
-}: {
-  permission: PermissionRequest;
-  busy: boolean;
-  act: (path: string, body?: unknown) => Promise<unknown>;
-}) {
-  const questions =
-    (
-      permission.details as {
-        questions?: Array<{
-          id: string;
-          question: string;
-          options?: Array<{ label: string; description?: string }>;
-        }>;
-      }
-    )?.questions ?? [];
-  const [answers, setAnswers] = useState<Record<string, string[]>>({});
-  const question = permission.method === "item/tool/requestUserInput";
-  function decide(decision: "accept" | "decline") {
-    void act("/permissions/" + permission.id, { decision, answers }).catch(() => {});
-  }
-  return (
-    <article className="permission-card">
-      <div>
-        <ShieldCheck size={20} />
-        <h2>
-          {question ? "Codex necesita una respuesta" : "Codex solicita tu autorización"}
-        </h2>
-      </div>
-      <p>{permissionDescription(permission.description)}</p>
-      {questions.map((q) => (
-        <label key={q.id}>
-          {q.question}
-          {q.options?.length ? (
-            <select
-              value={answers[q.id]?.[0] ?? ""}
-              onChange={(e) =>
-                setAnswers((old) => ({ ...old, [q.id]: [e.target.value] }))
-              }
-            >
-              <option value="" disabled>
-                Selecciona una respuesta
-              </option>
-              {q.options.map((o) => (
-                <option key={o.label} value={o.label}>
-                  {o.label}
-                  {o.description ? " · " + o.description : ""}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <input
-              value={answers[q.id]?.[0] ?? ""}
-              onChange={(e) =>
-                setAnswers((old) => ({ ...old, [q.id]: [e.target.value] }))
-              }
-            />
-          )}
-        </label>
-      ))}
-      <PermissionDetails details={permission.details} />
-      <details>
-        <summary>Ver datos técnicos originales (JSON)</summary>
-        <pre>{JSON.stringify(permission.details, null, 2)}</pre>
-      </details>
-      {permission.method === "item/permissions/requestApproval" && (
-        <p>
-          Se puede autorizar la red solicitada. Las ampliaciones de escritura fuera del
-          proyecto permanecen bloqueadas.
-        </p>
-      )}
-      <div className="button-row">
-        <button
-          className="primary"
-          disabled={busy || (question && questions.some((q) => !answers[q.id]?.[0]))}
-          onClick={() => decide("accept")}
-        >
-          {question ? "Enviar respuestas" : "Permitir esta operación"}
-        </button>
-        <button disabled={busy} onClick={() => decide("decline")}>
-          {question ? "Omitir" : "Denegar"}
-        </button>
-      </div>
-    </article>
   );
 }
 function CreateForm({
@@ -1906,142 +2071,6 @@ function EditForm({
     </form>
   );
 }
-const usageLabels = {
-  rolling: "5 horas",
-  weekly: "Semanal",
-  monthly: "Mensual",
-} as const;
-
-function EngineSelector({
-  models,
-  selection,
-  act,
-  busy,
-}: {
-  models: ModelOption[];
-  selection?: EngineSelection;
-  act: (path: string, body?: unknown) => Promise<unknown>;
-  busy: boolean;
-}) {
-  const [model, setModel] = useState(selection?.model ?? models[0]?.id ?? "");
-  const chosen = models.find((m) => m.id === model);
-  const variants = chosen?.variants ?? [];
-  const [variant, setVariant] = useState(
-    selection?.variant ?? (variants.includes("high") ? "high" : (variants[0] ?? "")),
-  );
-  return (
-    <form
-      className="engine-form"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void act("/engines/opencode", {
-          model,
-          variant: variant || undefined,
-        }).catch(() => {});
-      }}
-    >
-      <label>
-        Modelo de planeación y revisión
-        <select
-          value={model}
-          onChange={(e) => {
-            const next = e.target.value;
-            setModel(next);
-            const options = models.find((m) => m.id === next)?.variants ?? [];
-            setVariant(options.includes("high") ? "high" : (options[0] ?? ""));
-          }}
-        >
-          {models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-              {m.cost ? ` · $${m.cost.input}/$${m.cost.output} por Mtok` : ""}
-            </option>
-          ))}
-        </select>
-      </label>
-      {variants.length > 0 && (
-        <label>
-          Modalidad de razonamiento
-          <select value={variant} onChange={(e) => setVariant(e.target.value)}>
-            {variants.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      <button type="submit" disabled={busy}>
-        Aplicar selección
-      </button>
-      {selection && (
-        <small>
-          Selección vigente: {selection.model}
-          {selection.variant ? " · " + selection.variant : ""} ·{" "}
-          {stampDate(selection.updatedAt)}
-        </small>
-      )}
-    </form>
-  );
-}
-
-function UsagePanel({ usage }: { usage: UsageSnapshot }) {
-  const connected =
-    usage.connected && Date.now() - Date.parse(usage.lastAttemptAt) < 120000;
-  return (
-    <div className="usage-panel">
-      <div className="usage-head">
-        <strong>OpenCode Go</strong>
-        <span className={"usage-state " + (connected ? "ok" : "warn")}>
-          {connected ? "Actualizado" : "Sin conexión"}
-        </span>
-      </div>
-      {usage.windows ? (
-        <div className="usage-windows">
-          {(["rolling", "weekly", "monthly"] as const).map((key) => {
-            const window = usage.windows![key];
-            return (
-              <div className="usage-window" key={key}>
-                <div className="usage-window-head">
-                  <span>{usageLabels[key]}</span>
-                  <span>{window.usedPercent.toFixed(0)}% usado</span>
-                </div>
-                <div
-                  className="usage-bar"
-                  role="progressbar"
-                  aria-label={usageLabels[key]}
-                  aria-valuenow={window.usedPercent}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <span style={{ width: `${window.usedPercent}%` }} />
-                </div>
-                <small>
-                  {window.remainingPercent.toFixed(0)}% restante · Reinicia{" "}
-                  {stampDate(window.resetsAt)}
-                </small>
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <p>Sin datos de uso todavía.</p>
-      )}
-      {usage.error && <p className="run-error preserve">{usage.error}</p>}
-      <small>Última actualización: {stampDate(usage.updatedAt)}</small>
-      {usage.local && (
-        <small>
-          Consumo local: {usage.local.prompts} solicitudes ·{" "}
-          {(usage.local.tokens.input + usage.local.tokens.output).toLocaleString(
-            "es-CO",
-          )}{" "}
-          tokens · ${usage.local.cost.toFixed(2)}
-        </small>
-      )}
-    </div>
-  );
-}
-
 function Connections({
   state,
   act,
@@ -2054,7 +2083,9 @@ function Connections({
   const [label, setLabel] = useState("Mi equipo"),
     [role, setRole] = useState<"connector" | "mcp">("connector"),
     [token, setToken] = useState(""),
-    [copied, setCopied] = useState(false);
+    [copied, setCopied] = useState(false),
+    [resetText, setResetText] = useState(""),
+    [resetDone, setResetDone] = useState("");
   return (
     <section className="content-page connections">
       <div className="connection-grid">
@@ -2221,7 +2252,7 @@ function Connections({
                   void navigator.clipboard.writeText(token).then(() => setCopied(true));
                 }}
               >
-                <Copy size={14} />
+                {copied ? <DoneIcon size={14} /> : <CopyIcon size={14} />}
                 {copied ? "Copiada" : "Copiar"}
               </button>
               <button onClick={() => setToken("")}>Ocultar</button>
@@ -2247,6 +2278,44 @@ function Connections({
               )}
             </div>
           ))}
+        </div>
+      </div>
+      <div className="connection-grid">
+        <div>
+          <h2>Mantenimiento</h2>
+          <p>
+            Borrar todos los chats elimina sesiones, ejecuciones, permisos,
+            visuals, artefactos y eventos de chats. Conserva proyectos,
+            conectores, credenciales, motores y ajustes. Es irreversible.
+          </p>
+        </div>
+        <div>
+          <label>
+            Escribe BORRAR TODOS LOS CHATS para confirmar
+            <input
+              value={resetText}
+              onChange={(e) => setResetText(e.target.value)}
+              autoComplete="off"
+            />
+          </label>
+          <button
+            disabled={busy || resetText !== "BORRAR TODOS LOS CHATS"}
+            onClick={() => {
+              void act("/workspace/reset-chats", { confirm: resetText })
+                .then((r) => {
+                  const removed = (r as { removed?: { sessions?: number } })
+                    .removed;
+                  setResetText("");
+                  setResetDone(
+                    `Chats borrados: ${removed?.sessions ?? 0} sesiones.`,
+                  );
+                })
+                .catch(() => {});
+            }}
+          >
+            <Square size={14} /> Borrar todos los chats
+          </button>
+          {resetDone && <p role="status">{resetDone}</p>}
         </div>
       </div>
     </section>

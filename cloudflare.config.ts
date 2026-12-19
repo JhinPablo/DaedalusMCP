@@ -25,6 +25,8 @@ export default defineConfig(({ mode }) => {
         STAGING_URL: bindings.text(process.env.STAGING_URL ?? ""),
         BOOTSTRAP_HASH: bindings.text(process.env.DAEDALUS_BOOTSTRAP_HASH ?? ""),
         BOOTSTRAP_EXPIRES: bindings.text(process.env.DAEDALUS_BOOTSTRAP_EXPIRES ?? ""),
+        MAINTENANCE_HASH: bindings.text(process.env.DAEDALUS_MAINTENANCE_HASH ?? ""),
+        MAINTENANCE_EXPIRES: bindings.text(process.env.DAEDALUS_MAINTENANCE_EXPIRES ?? ""),
         ACCESS_TEAM_DOMAIN: bindings.text(process.env.ACCESS_TEAM_DOMAIN ?? ""),
         ACCESS_AUD: bindings.text(process.env.ACCESS_AUD ?? ""),
         OWNER_EMAIL: bindings.text(process.env.OWNER_EMAIL ?? ""),
