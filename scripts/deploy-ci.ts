@@ -324,19 +324,29 @@ try {
     .at(-1);
   if (previous) {
     const old = path.resolve(".daedalus/ci", r.id, "previous");
-    await download(previous.ciRunId!, old);
-    await mkdir("dist/client/assets", { recursive: true });
-    for (const file of await readdir(path.join(old, "client/assets")))
-      if (/^[A-Za-z0-9_.-]+$/.test(file)) {
-        try {
-          await readFile(path.join("dist/client/assets", file));
-        } catch {
-          await cp(
-            path.join(old, "client/assets", file),
-            path.join("dist/client/assets", file),
-          );
+    let downloaded = false;
+    try {
+      await download(previous.ciRunId!, old);
+      downloaded = true;
+    } catch {
+      console.warn(
+        "Previous published build artifact is unavailable; continuing without retained assets.",
+      );
+    }
+    if (downloaded) {
+      await mkdir("dist/client/assets", { recursive: true });
+      for (const file of await readdir(path.join(old, "client/assets")))
+        if (/^[A-Za-z0-9_.-]+$/.test(file)) {
+          try {
+            await readFile(path.join("dist/client/assets", file));
+          } catch {
+            await cp(
+              path.join(old, "client/assets", file),
+              path.join("dist/client/assets", file),
+            );
+          }
         }
-      }
+    }
   }
   const environment = mode === "staging" ? "staging" : "production";
   const env = {
